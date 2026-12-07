@@ -69,7 +69,11 @@ func ListenTCP(ctx context.Context, address net.Address, port net.Port, streamSe
 	}
 	if config := reality.ConfigFromStreamSettings(streamSettings); config != nil {
 		l.realityConfig = config.GetREALITYConfig()
-		l.spliceHandler = reality.NewSpliceHandler(config, l.realityConfig, reality.SpliceDialerFromContext(ctx))
+		if dispFn := reality.SpliceDispatcherFromContext(ctx); dispFn != nil {
+			l.spliceHandler = reality.NewSpliceHandlerWithDispatcher(config, l.realityConfig, dispFn)
+		} else {
+			l.spliceHandler = reality.NewSpliceHandler(config, l.realityConfig, reality.SpliceDialerFromContext(ctx))
+		}
 		go goreality.DetectPostHandshakeRecordsLens(l.realityConfig)
 	}
 

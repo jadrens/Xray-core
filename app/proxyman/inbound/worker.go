@@ -2,7 +2,6 @@ package inbound
 
 import (
 	"context"
-	"io"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -12,7 +11,6 @@ import (
 	c "github.com/xtls/xray-core/common/ctx"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/common/net/cnc"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal/done"
@@ -21,6 +19,7 @@ import (
 	"github.com/xtls/xray-core/features/stats"
 	"github.com/xtls/xray-core/proxy"
 	hysteria_proxy "github.com/xtls/xray-core/proxy/hysteria"
+	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/hysteria"
 	"github.com/xtls/xray-core/transport/internet/reality"
@@ -134,54 +133,47 @@ func (w *tcpWorker) Proxy() proxy.Inbound {
 	return w.proxy
 }
 
-func (w *tcpWorker) spliceDial(dialCtx context.Context, dest net.Destination) (io.ReadWriteCloser, error) {
-	if err := dialCtx.Err(); err != nil {
-		return nil, err
+func (w *tcpWorker) spliceDispatch(
+	dest net.Destination,
+	rawConn net.Conn,
+	makeLink func(statConn net.Conn, cancel context.CancelFunc) (*session.Inbound, *transport.Link, func()),
+) error {
+	statConn := rawConn
+	if w.uplinkCounter != nil || w.downlinkCounter != nil {
+		statConn = &stat.CounterConnection{
+			Connection:   rawConn,
+			ReadCounter:  w.uplinkCounter,
+			WriteCounter: w.downlinkCounter,
+		}
 	}
+
 	sessCtx, sessCancel := context.WithCancel(w.ctx)
+	defer sessCancel()
 	sessCtx = c.ContextWithID(sessCtx, session.NewID())
 	sessCtx = session.ContextWithOutbounds(sessCtx, []*session.Outbound{{}})
-	sessCtx = session.ContextWithInbound(sessCtx, &session.Inbound{
-		Gateway: net.TCPDestination(w.address, w.port),
-		Tag:     w.tag,
-		Name:    "reality-ech-splice",
-	})
-	sessCtx = session.ContextWithContent(sessCtx, new(session.Content))
 
-	link, err := w.dispatcher.Dispatch(sessCtx, dest)
-	if err != nil {
-		sessCancel()
-		return nil, err
+	inbound, link, cleanup := makeLink(statConn, sessCancel)
+	if cleanup != nil {
+		defer cleanup()
 	}
-	cc := common.ChainedClosable{}
-	if cw, ok := link.Writer.(common.Closable); ok {
-		cc = append(cc, cw)
-	}
-	if cr, ok := link.Reader.(common.Closable); ok {
-		cc = append(cc, cr)
-	}
-	cc = append(cc, cancelCloser{cancel: sessCancel})
-	conn := cnc.NewConnection(
-		cnc.ConnectionInputMulti(link.Writer),
-		cnc.ConnectionOutputMulti(link.Reader),
-		cnc.ConnectionOnClose(cc),
-	)
-	return conn, nil
-}
+	inbound.Source = net.DestinationFromAddr(statConn.RemoteAddr())
+	inbound.Local = net.DestinationFromAddr(statConn.LocalAddr())
+	inbound.Gateway = net.TCPDestination(w.address, w.port)
+	inbound.Tag = w.tag
+	inbound.Name = "reality-ech-splice"
+	sessCtx = session.ContextWithInbound(sessCtx, inbound)
 
-type cancelCloser struct {
-	cancel context.CancelFunc
-}
+	content := new(session.Content)
+	content.SniffingRequest = w.sniffingRequest
+	sessCtx = session.ContextWithContent(sessCtx, content)
 
-func (c cancelCloser) Close() error {
-	c.cancel()
-	return nil
+	return w.dispatcher.DispatchLink(sessCtx, dest, link)
 }
 
 func (w *tcpWorker) Start() error {
 	ctx := context.Background()
 	if w.dispatcher != nil {
-		ctx = reality.ContextWithSpliceDialer(ctx, w.spliceDial)
+		ctx = reality.ContextWithSpliceDispatcher(ctx, w.spliceDispatch)
 	}
 
 	if v, ok := w.proxy.(*hysteria_proxy.Server); ok {

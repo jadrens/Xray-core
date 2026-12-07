@@ -19,7 +19,10 @@ import (
 	"time"
 
 	goreality "github.com/xtls/reality"
+	"github.com/xtls/xray-core/common/buf"
 	xraynet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/transport"
 )
 
 func buildTestClientHello(sni string, offersTLS13 bool, extraExts ...tlsExtension) []byte {
@@ -91,12 +94,13 @@ func TestMaskUnmaskECHRoundtrip(t *testing.T) {
 			target: SpliceTarget{AddrType: echAtypIPv4, IP: netip.MustParseAddr("1.1.1.1"), Port: 443},
 		},
 		{
-			name:   "ipv6-no-sni",
-			orig:   buildTestClientHello("", true, tlsExtension{typ: extECH, data: []byte{9, 8, 7, 6}}),
+			name:   "ipv6-no-sni-with-leading-grease-and-padding",
+			orig:   buildTestClientHello("", true, tlsExtension{typ: 0x2a2a, data: []byte{}}, tlsExtension{typ: extPadding, data: make([]byte, 16)}),
 			target: SpliceTarget{AddrType: echAtypIPv6, IP: netip.MustParseAddr("2606:4700:4700::1111"), Port: 8443},
 		},
 	}
 
+	seenCfgIDs := make(map[byte]bool)
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			masked, err := MaskECHClientHello(tc.orig, priv.PublicKey(), secret, coverSNI, tc.target, now)
@@ -113,6 +117,15 @@ func TestMaskUnmaskECHRoundtrip(t *testing.T) {
 			if parsedMasked.echExtIdx < 0 {
 				t.Fatalf("outer ClientHello missing 0xfe0d ECH extension")
 			}
+			echData := parsedMasked.extensions[parsedMasked.echExtIdx].data
+			if binary.BigEndian.Uint16(echData[3:5]) != echAEADAES128GCM {
+				t.Fatalf("aead_id = 0x%04x, want 0x0001 (AES-128-GCM)", binary.BigEndian.Uint16(echData[3:5]))
+			}
+			payloadLen := int(binary.BigEndian.Uint16(echData[40:42]))
+			if payloadLen < 144 || (payloadLen-16)%32 != 0 {
+				t.Fatalf("payloadLen = %d violates RFC 9849 32B bucket >=144", payloadLen)
+			}
+			seenCfgIDs[echData[5]] = true
 
 			var replayed bool
 			restored, gotTarget, err := UnmaskECHClientHello(masked, priv, secret, serverNames, now, 30*time.Second, func([32]byte) bool {
@@ -132,6 +145,13 @@ func TestMaskUnmaskECHRoundtrip(t *testing.T) {
 				t.Fatalf("target mismatch: got %+v want %+v", gotTarget, tc.target)
 			}
 
+			// Tampering outer ClientHello outside ECH extension must fail full-AAD check.
+			tampered := append([]byte(nil), masked...)
+			tampered[45] ^= 0xff // inside random / cipher suites
+			if _, _, err := UnmaskECHClientHello(tampered, priv, secret, serverNames, now, 30*time.Second, nil); err == nil {
+				t.Fatal("expected full-ClientHello AAD tamper rejection")
+			}
+
 			// Replay must be rejected.
 			if _, _, err := UnmaskECHClientHello(masked, priv, secret, serverNames, now, 30*time.Second, func([32]byte) bool {
 				return true
@@ -139,6 +159,65 @@ func TestMaskUnmaskECHRoundtrip(t *testing.T) {
 				t.Fatal("expected replay rejection")
 			}
 		})
+	}
+	if len(seenCfgIDs) == 0 {
+		t.Fatal("expected cfgID tracking")
+	}
+}
+
+func TestClassifyServerHelloAndHRR(t *testing.T) {
+	buildSH := func(random [32]byte, tls13 bool) []byte {
+		sh := make([]byte, 0, 64)
+		sh = append(sh, 0x03, 0x03) // legacy version
+		sh = append(sh, random[:]...)
+		sh = append(sh, 0x00)       // session_id_len=0
+		sh = append(sh, 0x13, 0x01) // TLS_AES_128_GCM_SHA256
+		sh = append(sh, 0x00)       // compression=0
+		if tls13 {
+			sh = append(sh, 0x00, 0x06, 0x00, 0x2b, 0x00, 0x02, 0x03, 0x04)
+		} else {
+			sh = append(sh, 0x00, 0x00)
+		}
+		hsLen := len(sh)
+		recLen := 4 + hsLen
+		rec := make([]byte, 5+recLen)
+		rec[0] = 0x16
+		rec[1] = 0x03
+		rec[2] = 0x03
+		binary.BigEndian.PutUint16(rec[3:5], uint16(recLen))
+		rec[5] = 0x02
+		rec[6] = byte(hsLen >> 16)
+		rec[7] = byte(hsLen >> 8)
+		rec[8] = byte(hsLen)
+		copy(rec[9:], sh)
+		return rec
+	}
+
+	var rnd [32]byte
+	_, _ = rand.Read(rnd[:])
+	tls13SH := buildSH(rnd, true)
+	if !IsTLS13ServerHello(tls13SH) || IsTLS13HelloRetryRequest(tls13SH) {
+		t.Fatal("genuine TLS 1.3 ServerHello misclassified")
+	}
+
+	hrr := buildSH(hrrMagicRandom, true)
+	if IsTLS13ServerHello(hrr) {
+		t.Fatal("HRR MUST NOT pass IsTLS13ServerHello (plaintext SNI leak!)")
+	}
+	if !IsTLS13HelloRetryRequest(hrr) {
+		t.Fatal("HRR not detected by IsTLS13HelloRetryRequest")
+	}
+
+	tls12SH := buildSH(rnd, false)
+	if classifyServerHello(tls12SH) != shNonTLS13 {
+		t.Fatal("TLS 1.2 ServerHello should classify as shNonTLS13")
+	}
+	alert := []byte{0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28}
+	if classifyServerHello(alert) != shNonTLS13 {
+		t.Fatal("TLS Alert should classify as shNonTLS13")
+	}
+	if classifyServerHello(tls13SH[:len(tls13SH)-3]) != shIncomplete {
+		t.Fatal("truncated TLS 1.3 ServerHello should classify as shIncomplete")
 	}
 }
 
@@ -342,6 +421,126 @@ func TestSpliceHandlerPassThroughAndDowngrade(t *testing.T) {
 	binary.BigEndian.PutUint16(hdr[3:5], 0)
 	if IsTLS13ServerHello(hdr[:]) {
 		t.Fatal("empty ServerHello must return false")
+	}
+
+	// 4. HRR-sending target must abort splice WITHOUT polluting non-TLS1.3 cache.
+	hrrLn, err := stdnet.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = hrrLn.Close() })
+	hrrPort := uint16(hrrLn.Addr().(*stdnet.TCPAddr).Port)
+	go func() {
+		c, aErr := hrrLn.Accept()
+		if aErr != nil {
+			return
+		}
+		defer c.Close()
+		tmp := make([]byte, 2048)
+		_, _ = c.Read(tmp)
+		sh := make([]byte, 0, 50)
+		sh = append(sh, 0x03, 0x03)
+		sh = append(sh, hrrMagicRandom[:]...)
+		sh = append(sh, 0x00, 0x13, 0x01, 0x00, 0x00, 0x06, 0x00, 0x2b, 0x00, 0x02, 0x03, 0x04)
+		rec := make([]byte, 5+4+len(sh))
+		rec[0], rec[1], rec[2] = 0x16, 0x03, 0x03
+		binary.BigEndian.PutUint16(rec[3:5], uint16(4+len(sh)))
+		rec[5] = 0x02
+		rec[6], rec[7], rec[8] = byte(len(sh)>>16), byte(len(sh)>>8), byte(len(sh))
+		copy(rec[9:], sh)
+		_, _ = c.Write(rec)
+	}()
+
+	c4, s4 := stdnet.Pipe()
+	doneHRR := make(chan struct{})
+	go func() {
+		defer close(doneHRR)
+		_, h4, _ := handler.HandleOrPassThrough(s4)
+		if !h4 {
+			t.Error("expected HRR abort to report handled=true")
+		}
+	}()
+	maskedHRR, err := MaskECHClientHello(buildTestClientHello("hrr.test", true), priv.PublicKey(), secret, coverSNI,
+		SpliceTarget{AddrType: echAtypIPv4, IP: netip.MustParseAddr("127.0.0.1"), Port: hrrPort}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = c4.Write(maskedHRR)
+	downstreamHRR, err := io.ReadAll(c4)
+	_ = c4.Close()
+	<-doneHRR
+	if err != nil || len(downstreamHRR) != 0 {
+		t.Fatalf("expected 0 downstream bytes on HRR abort, got %d err=%v", len(downstreamHRR), err)
+	}
+	destHRR := xraynet.TCPDestination(xraynet.ParseAddress("127.0.0.1"), xraynet.Port(hrrPort))
+	if IsNonTLS13Target(destHRR) {
+		t.Fatal("HRR target MUST NOT be marked as non-TLS1.3")
+	}
+
+	// 5. SpliceHandlerWithDispatcher verifies DispatchLink + CanSpliceCopy flip on ServerHello.
+	var canSpliceAtEnd int
+	dispHandler := NewSpliceHandlerWithDispatcher(
+		&Config{SpliceSecret: secret, SpliceMaxTimeDiff: 30000},
+		&goreality.Config{PrivateKey: priv, ServerNames: map[string]bool{coverSNI: true}},
+		func(dest xraynet.Destination, rawConn xraynet.Conn, makeLink func(xraynet.Conn, context.CancelFunc) (*session.Inbound, *transport.Link, func())) error {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			inbound, link, cleanup := makeLink(rawConn, cancel)
+			defer cleanup()
+			var d stdnet.Dialer
+			targetConn, dErr := d.DialContext(ctx, "tcp", dest.NetAddr())
+			if dErr != nil {
+				return dErr
+			}
+			defer targetConn.Close()
+			t1 := func() error {
+				return buf.Copy(link.Reader, buf.NewWriter(targetConn))
+			}
+			t2 := func() error {
+				defer func() { _ = targetConn.Close() }()
+				return buf.Copy(buf.NewReader(targetConn), link.Writer)
+			}
+			err1 := make(chan error, 1)
+			go func() { err1 <- t1() }()
+			err2 := t2()
+			<-err1
+			canSpliceAtEnd = inbound.CanSpliceCopy
+			return err2
+		},
+	)
+	c5, s5 := stdnet.Pipe()
+	doneDisp := make(chan bool, 1)
+	go func() {
+		_, h5, err5 := dispHandler.HandleOrPassThrough(s5)
+		doneDisp <- h5 && err5 == nil
+	}()
+	maskingConn5 := &clientHelloMaskConn{
+		Conn:     c5,
+		pub:      priv.PublicKey(),
+		secret:   secret,
+		coverSNI: coverSNI,
+		target:   SpliceTarget{AddrType: echAtypIPv4, IP: netip.MustParseAddr("127.0.0.1"), Port: port13},
+	}
+	tlsClient5 := gotls.Client(maskingConn5, &gotls.Config{
+		ServerName:         "origin13.test",
+		InsecureSkipVerify: true,
+		MinVersion:         gotls.VersionTLS13,
+	})
+	if err := tlsClient5.Handshake(); err != nil {
+		t.Fatalf("dispatcher TLS 1.3 handshake failed: %v", err)
+	}
+	_, _ = tlsClient5.Write([]byte("disp-ping"))
+	resp5 := make([]byte, 32)
+	n5, _ := tlsClient5.Read(resp5)
+	if string(resp5[:n5]) != "OK:disp-ping" {
+		t.Fatalf("unexpected dispatcher response %q", string(resp5[:n5]))
+	}
+	_ = tlsClient5.Close()
+	if !<-doneDisp {
+		t.Fatal("expected dispatcher handler to succeed")
+	}
+	if canSpliceAtEnd != 1 {
+		t.Fatalf("expected inbound.CanSpliceCopy == 1 after TLS 1.3 ServerHello, got %d", canSpliceAtEnd)
 	}
 }
 
