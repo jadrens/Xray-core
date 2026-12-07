@@ -92,23 +92,25 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 			conn.Close()
 			return nil, errors.New("MITM freedom RAW TLS: unexpected Negotiated Protocol (" + negotiatedProtocol + ") with " + mitmServerName)
 		}
-	} else if config := reality.ConfigFromStreamSettings(streamSettings); config != nil {
+	} else if config := reality.ConfigFromStreamSettings(streamSettings); config != nil && !reality.SkipClientHandshakeFromContext(ctx) {
 		if conn, err = reality.UClient(conn, config, ctx, dest); err != nil {
 			return nil, err
 		}
 	}
 
-	tcpSettings := streamSettings.ProtocolSettings.(*Config)
-	if tcpSettings.HeaderSettings != nil {
-		headerConfig, err := tcpSettings.HeaderSettings.GetInstance()
-		if err != nil {
-			return nil, errors.New("failed to get header settings").Base(err)
+	if !reality.SkipClientHandshakeFromContext(ctx) {
+		tcpSettings := streamSettings.ProtocolSettings.(*Config)
+		if tcpSettings.HeaderSettings != nil {
+			headerConfig, err := tcpSettings.HeaderSettings.GetInstance()
+			if err != nil {
+				return nil, errors.New("failed to get header settings").Base(err)
+			}
+			auth, err := internet.CreateConnectionAuthenticator(headerConfig)
+			if err != nil {
+				return nil, errors.New("failed to create header authenticator").Base(err)
+			}
+			conn = auth.Client(conn)
 		}
-		auth, err := internet.CreateConnectionAuthenticator(headerConfig)
-		if err != nil {
-			return nil, errors.New("failed to create header authenticator").Base(err)
-		}
-		conn = auth.Client(conn)
 	}
 	return stat.Connection(conn), nil
 }

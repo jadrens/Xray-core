@@ -46,6 +46,7 @@ const (
 	extServerName        = 0x0000
 	extPadding           = 0x0015
 	extPreSharedKey      = 0x0029
+	extEarlyData         = 0x002a
 	extSupportedVersions = 0x002b
 	extECH               = 0xfe0d
 
@@ -160,8 +161,55 @@ type SpliceDispatchFunc func(
 	makeLink func(statConn net.Conn, cancel context.CancelFunc) (*session.Inbound, *transport.Link, func()),
 ) error
 
+// SpliceTargetFromDestination converts a TCP net.Destination into a validated SpliceTarget,
+// rejecting invalid ports and forbidden/FakeIP addresses.
+func SpliceTargetFromDestination(dest net.Destination) (SpliceTarget, error) {
+	if !dest.IsValid() || dest.Address == nil || dest.Port == 0 {
+		return SpliceTarget{}, errors.New("invalid ECH-Splice destination")
+	}
+	var target SpliceTarget
+	switch {
+	case dest.Address.Family().IsDomain():
+		target = SpliceTarget{
+			AddrType: echAtypDomain,
+			Domain:   dest.Address.Domain(),
+			Port:     uint16(dest.Port),
+		}
+	case dest.Address.Family().IsIP():
+		addr, ok := netip.AddrFromSlice(dest.Address.IP())
+		if !ok {
+			return SpliceTarget{}, errors.New("invalid IP address")
+		}
+		addr = addr.Unmap()
+		if addr.Is4() {
+			target = SpliceTarget{AddrType: echAtypIPv4, IP: addr, Port: uint16(dest.Port)}
+		} else {
+			target = SpliceTarget{AddrType: echAtypIPv6, IP: addr, Port: uint16(dest.Port)}
+		}
+	default:
+		return SpliceTarget{}, errors.New("unsupported ECH-Splice address family")
+	}
+	if err := validateTargetHost(target); err != nil {
+		return SpliceTarget{}, err
+	}
+	return target, nil
+}
+
 type spliceDialerContextKey struct{}
 type spliceDispatcherContextKey struct{}
+type skipClientHandshakeContextKey struct{}
+
+// ContextWithSkipClientHandshake instructs the TCP transport dialer to skip the REALITY
+// client TLS handshake (and header obfuscation) so an outer client can attempt ECH-Splice.
+func ContextWithSkipClientHandshake(ctx context.Context) context.Context {
+	return context.WithValue(ctx, skipClientHandshakeContextKey{}, true)
+}
+
+// SkipClientHandshakeFromContext reports whether REALITY client handshake should be skipped.
+func SkipClientHandshakeFromContext(ctx context.Context) bool {
+	v, _ := ctx.Value(skipClientHandshakeContextKey{}).(bool)
+	return v
+}
 
 // ContextWithSpliceDialer attaches a SpliceDialFunc to ctx.
 func ContextWithSpliceDialer(ctx context.Context, fn SpliceDialFunc) context.Context {
@@ -343,6 +391,8 @@ type parsedClientHello struct {
 	echExtIdx        int
 	echExtDataOffset int // offset of extECH.data within the parsed ClientHello record
 	offersTLS13      bool
+	hasPreSharedKey  bool
+	hasEarlyData     bool
 }
 
 func parseClientHello(record []byte) (*parsedClientHello, error) {
@@ -463,6 +513,10 @@ func parseClientHello(record []byte) (*parsedClientHello, error) {
 			if parseSupportedVersionsTLS13(data) {
 				ch.offersTLS13 = true
 			}
+		case extPreSharedKey:
+			ch.hasPreSharedKey = true
+		case extEarlyData:
+			ch.hasEarlyData = true
 		}
 	}
 	return ch, nil
@@ -587,15 +641,16 @@ func parseSupportedVersionsTLS13(data []byte) bool {
 }
 
 var (
-	prefixFakeIPv4 = netip.MustParsePrefix("198.18.0.0/15")
-	prefixFakeIPv6 = netip.MustParsePrefix("fc00::/7")
+	prefixFakeIPv4  = netip.MustParsePrefix("198.18.0.0/15")
+	prefixFakeIPv6  = netip.MustParsePrefix("fc00::/7")
+	prefixXrayFake6 = netip.MustParsePrefix("2001:2::/48")
 )
 
 func isForbiddenTargetIP(addr netip.Addr) bool {
 	if !addr.IsValid() || addr.IsUnspecified() || addr.IsMulticast() {
 		return true
 	}
-	return prefixFakeIPv4.Contains(addr) || prefixFakeIPv6.Contains(addr)
+	return prefixFakeIPv4.Contains(addr) || prefixFakeIPv6.Contains(addr) || prefixXrayFake6.Contains(addr)
 }
 
 func validateTargetHost(target SpliceTarget) error {
@@ -1029,75 +1084,83 @@ func unmaskECHClientHelloWithKeys(
 	return restored, target, nil
 }
 
-type serverHelloKind uint8
+// ServerHelloKind classifies the server's initial TLS response during ECH-Splice probing.
+type ServerHelloKind uint8
 
 const (
-	shIncomplete serverHelloKind = iota
-	shTLS13
-	shHRR
-	shNonTLS13
+	SHIncomplete ServerHelloKind = iota
+	SHTLS13
+	SHHRR
+	SHNonTLS13
 )
 
-// classifyServerHello distinguishes TLS 1.3 ServerHello, RFC 8446 HelloRetryRequest,
+const (
+	shIncomplete = SHIncomplete
+	shTLS13      = SHTLS13
+	shHRR        = SHHRR
+	shNonTLS13   = SHNonTLS13
+)
+
+// ClassifyServerHello distinguishes TLS 1.3 ServerHello, RFC 8446 HelloRetryRequest,
 // non-TLS1.3/Alert responses, and incomplete fragmented records.
-func classifyServerHello(data []byte) serverHelloKind {
+func ClassifyServerHello(data []byte) ServerHelloKind {
 	if len(data) == 0 {
-		return shIncomplete
+		return SHIncomplete
 	}
 	if data[0] != 0x16 {
-		return shNonTLS13
+		return SHNonTLS13
 	}
 	if len(data) < 5 {
-		return shIncomplete
+		return SHIncomplete
 	}
 	if data[1] != 0x03 || data[2] < 0x01 || data[2] > 0x04 {
-		return shNonTLS13
+		return SHNonTLS13
 	}
 	recLen := int(binary.BigEndian.Uint16(data[3:5]))
 	if recLen < 4 || recLen > 16384 {
-		return shNonTLS13
+		return SHNonTLS13
 	}
 	if len(data) < 5+recLen {
-		return shIncomplete
+		return SHIncomplete
 	}
 	hs := data[5 : 5+recLen]
 	if hs[0] != 0x02 {
-		return shNonTLS13
+		return SHNonTLS13
 	}
 	hsLen := int(hs[1])<<16 | int(hs[2])<<8 | int(hs[3])
 	if hsLen < 38 || 4+hsLen > len(hs) {
-		return shNonTLS13
+		return SHNonTLS13
 	}
 	sh := hs[4 : 4+hsLen]
 	if sh[0] != 0x03 || sh[1] != 0x03 {
-		return shNonTLS13
+		return SHNonTLS13
 	}
 	// RFC 8446 Section 4.1.3: HelloRetryRequest uses the same HandshakeType and
 	// supported_versions=0x0304 as ServerHello, distinguished by its fixed 32B Random.
 	// Allowing HRR to splice would cause the client's ClientHello2 to carry plaintext SNI.
 	if bytes.Equal(sh[2:34], hrrMagicRandom[:]) {
-		return shHRR
+		return SHHRR
 	}
 	pos := 34
 	if pos >= len(sh) {
-		return shNonTLS13
+		return SHNonTLS13
 	}
 	sidLen := int(sh[pos])
 	pos++
 	if pos+sidLen+3 > len(sh) {
-		return shNonTLS13
+		return SHNonTLS13
 	}
 	pos += sidLen + 2 + 1 // cipher_suite(2) + compression_method(1)
 	if pos == len(sh) {
-		return shNonTLS13
+		return SHNonTLS13
 	}
 	if pos+2 > len(sh) {
-		return shNonTLS13
+		return SHNonTLS13
 	}
 	extLen := int(binary.BigEndian.Uint16(sh[pos : pos+2]))
 	pos += 2
 	if pos+extLen != len(sh) {
-		return shNonTLS13
+		return SHNonTLS13
 	}
 	end := pos + extLen
 	for pos+4 <= end {
@@ -1105,25 +1168,109 @@ func classifyServerHello(data []byte) serverHelloKind {
 		l := int(binary.BigEndian.Uint16(sh[pos+2 : pos+4]))
 		pos += 4
 		if pos+l > end {
-			return shNonTLS13
+			return SHNonTLS13
 		}
 		if typ == extSupportedVersions && l == 2 && sh[pos] == 0x03 && sh[pos+1] == 0x04 {
-			return shTLS13
+			return SHTLS13
 		}
 		pos += l
 	}
-	return shNonTLS13
+	return SHNonTLS13
+}
+
+func classifyServerHello(data []byte) ServerHelloKind {
+	return ClassifyServerHello(data)
+}
+
+// FirstWriteVerdict classifies the client's initial bytes for client-side ECH-Splice eligibility.
+type FirstWriteVerdict uint8
+
+const (
+	FirstWriteNeedMore FirstWriteVerdict = iota
+	FirstWriteTLS13
+	FirstWriteTLSNon13
+	FirstWriteNonTLS
+	FirstWriteBypassTLS13
+)
+
+// InspectClientFirstWrite determines whether initial client payload contains a complete
+// TLS 1.3 ClientHello suitable for ECH-Splice.
+func InspectClientFirstWrite(data []byte) (FirstWriteVerdict, int, error) {
+	if len(data) == 0 {
+		return FirstWriteNeedMore, 0, nil
+	}
+	if data[0] != 0x16 {
+		return FirstWriteNonTLS, 0, nil
+	}
+	if len(data) < 5 {
+		return FirstWriteNeedMore, 0, nil
+	}
+	if data[1] != 0x03 || data[2] < 0x01 || data[2] > 0x04 {
+		return FirstWriteNonTLS, 0, nil
+	}
+	n := int(binary.BigEndian.Uint16(data[3:5]))
+	if n < 4 || n > 16384 {
+		return FirstWriteNonTLS, 0, nil
+	}
+	total := 5 + n
+	if len(data) >= 6 && data[5] != 0x01 {
+		return FirstWriteNonTLS, 0, nil
+	}
+	if len(data) < total {
+		return FirstWriteNeedMore, total, nil
+	}
+	ch, err := parseClientHello(data[:total])
+	if err != nil {
+		return FirstWriteNonTLS, total, err
+	}
+	if !ch.offersTLS13 {
+		return FirstWriteTLSNon13, total, nil
+	}
+	if ch.hasPreSharedKey || ch.hasEarlyData {
+		return FirstWriteBypassTLS13, total, nil
+	}
+	return FirstWriteTLS13, total, nil
+}
+
+// ReadSpliceServerHello reads from conn until a full ServerHello/Alert is classified or timeout/EOF occurs.
+func ReadSpliceServerHello(conn stdnet.Conn, timeout time.Duration) ([]byte, ServerHelloKind, error) {
+	if timeout > 0 {
+		_ = conn.SetReadDeadline(time.Now().Add(timeout))
+		defer func() { _ = conn.SetReadDeadline(time.Time{}) }()
+	}
+	var shBuf [maxProbeServerHello]byte
+	total := 0
+	var kind ServerHelloKind
+	var rerr error
+	for total < len(shBuf) {
+		var n int
+		n, rerr = conn.Read(shBuf[total:])
+		if n > 0 {
+			total += n
+			kind = ClassifyServerHello(shBuf[:total])
+			if kind != SHIncomplete {
+				break
+			}
+		}
+		if rerr != nil {
+			break
+		}
+	}
+	if total == 0 {
+		return nil, kind, rerr
+	}
+	return append([]byte(nil), shBuf[:total]...), kind, rerr
 }
 
 // IsTLS13ServerHello validates that a TLS record contains a genuine TLS 1.3 ServerHello
 // (and explicitly excludes TLS 1.3 HelloRetryRequest).
 func IsTLS13ServerHello(data []byte) bool {
-	return classifyServerHello(data) == shTLS13
+	return ClassifyServerHello(data) == SHTLS13
 }
 
 // IsTLS13HelloRetryRequest reports whether data holds an RFC 8446 HelloRetryRequest.
 func IsTLS13HelloRetryRequest(data []byte) bool {
-	return classifyServerHello(data) == shHRR
+	return ClassifyServerHello(data) == SHHRR
 }
 
 // SpliceHandler intercepts incoming REALITY connections to handle opt-in ECH-Splice sessions.
@@ -1139,7 +1286,7 @@ type SpliceHandler struct {
 }
 
 func buildSpliceHandler(cfg *Config, realityCfg *goreality.Config, dialFn SpliceDialFunc, dispatchFn SpliceDispatchFunc) *SpliceHandler {
-	if cfg == nil || cfg.SpliceSecret == "" || realityCfg == nil || realityCfg.PrivateKey == nil {
+	if cfg == nil || !cfg.EnableEchSplice || cfg.SpliceSecret == "" || realityCfg == nil || realityCfg.PrivateKey == nil {
 		return nil
 	}
 	if dialFn == nil && dispatchFn == nil {
@@ -1349,7 +1496,7 @@ func (h *SpliceHandler) serveSplicedDirect(clientConn net.Conn, origCH []byte, d
 	}
 	var shBuf [maxProbeServerHello]byte
 	shTotal := 0
-	var kind serverHelloKind
+	var kind ServerHelloKind
 	for shTotal < len(shBuf) {
 		n, rerr := targetConn.Read(shBuf[shTotal:])
 		if n > 0 {

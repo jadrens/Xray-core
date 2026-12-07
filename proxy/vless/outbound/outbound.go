@@ -53,6 +53,8 @@ type Handler struct {
 	cone          bool
 	encryption    *encryption.ClientInstance
 	reverse       *Reverse
+	instance      *core.Instance
+	echSplice     *echSpliceClientState
 
 	testpre  uint32
 	initpre  sync.Once
@@ -75,10 +77,12 @@ func New(ctx context.Context, config *Config) (*Handler, error) {
 	}
 
 	v := core.MustFromContext(ctx)
+	streamSettings, _ := session.StreamSettingsFromContext(ctx).(*internet.MemoryStreamConfig)
 	handler := &Handler{
 		server:        server,
 		policyManager: v.GetFeature(policy.ManagerType()).(policy.Manager),
 		cone:          ctx.Value("cone").(bool),
+		instance:      v,
 	}
 
 	a := handler.server.User.Account.(*vless.MemoryAccount)
@@ -94,6 +98,7 @@ func New(ctx context.Context, config *Config) (*Handler, error) {
 			return nil, errors.New("failed to use encryption").Base(err)
 		}
 	}
+	handler.echSplice = newECHSpliceClientState(streamSettings, handler.encryption != nil)
 
 	if a.Reverse != nil {
 		rvsCtx := session.ContextWithInbound(ctx, &session.Inbound{
@@ -152,6 +157,27 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 	ob.Name = "vless"
 
 	rec := h.server
+	clientReader := link.Reader
+	disableXTLS := false
+	isEligibleECH := h.echSplice != nil &&
+		h.reverse == nil &&
+		h.encryption == nil &&
+		ob.Target.Network == net.Network_TCP &&
+		(!ob.Target.Address.Family().IsDomain() ||
+			(ob.Target.Address.Domain() != "v1.mux.cool" && ob.Target.Address.Domain() != "v1.rvs.cool"))
+	if isEligibleECH {
+		earlyUser := rec.User
+		earlyPolicy := h.policyManager.ForLevel(earlyUser.Level)
+		handled, replayReader, dXTLS, sErr := h.tryProcessECHSplice(ctx, link, dialer, rec, ob, earlyPolicy)
+		if handled {
+			return sErr
+		}
+		if replayReader != nil {
+			clientReader = replayReader
+		}
+		disableXTLS = dXTLS
+	}
+
 	var conn stat.Connection
 
 	if h.testpre > 0 && h.reverse == nil {
@@ -297,9 +323,12 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 		}
 	}, sessionPolicy.Timeouts.ConnectionIdle)
 
-	clientReader := link.Reader // .(*pipe.Reader)
 	clientWriter := link.Writer // .(*pipe.Writer)
 	trafficState := proxy.NewTrafficState(account.ID.Bytes())
+	if disableXTLS {
+		trafficState.DisableXtls = true
+		trafficState.EnableXtls = false
+	}
 	if request.Command == protocol.RequestCommandUDP && (requestAddons.Flow == vless.XRV || (h.cone && request.Port != 53 && request.Port != 443)) {
 		request.Command = protocol.RequestCommandMux
 		request.Address = net.DomainAddress("v1.mux.cool")

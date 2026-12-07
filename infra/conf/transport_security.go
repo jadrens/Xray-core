@@ -50,14 +50,23 @@ type REALITYConfig struct {
 	Mldsa65Verify string `json:"mldsa65Verify"`
 	SpiderX       string `json:"spiderX"`
 
-	SpliceSecret      string `json:"spliceSecret"`
-	SpliceMaxTimeDiff uint64 `json:"spliceMaxTimeDiff"`
+	SpliceSecret         string `json:"spliceSecret"`
+	SpliceMaxTimeDiff    uint64 `json:"spliceMaxTimeDiff"`
+	EnableECHSplice      bool   `json:"enable-ech-splice"`
+	EnableECHSpliceCamel bool   `json:"enableEchSplice"`
 }
 
 func (c *REALITYConfig) Build() (proto.Message, error) {
 	config := new(reality.Config)
 	config.MasterKeyLog = c.MasterKeyLog
 	config.Show = c.Show
+	enableECH := c.EnableECHSplice || c.EnableECHSpliceCamel
+	if enableECH && len(c.SpliceSecret) < 8 {
+		return nil, errors.New(`REALITY "enable-ech-splice" requires "spliceSecret" of at least 8 characters`)
+	}
+	config.EnableEchSplice = enableECH
+	config.SpliceSecret = c.SpliceSecret
+	config.SpliceMaxTimeDiff = c.SpliceMaxTimeDiff
 	var err error
 	if c.Target != nil {
 		c.Dest = c.Target
@@ -153,8 +162,6 @@ func (c *REALITYConfig) Build() (proto.Message, error) {
 		config.Xver = c.Xver
 		config.ServerNames = c.ServerNames
 		config.MaxTimeDiff = c.MaxTimeDiff
-		config.SpliceSecret = c.SpliceSecret
-		config.SpliceMaxTimeDiff = c.SpliceMaxTimeDiff
 
 		if c.Mldsa65Seed != "" {
 			if c.Mldsa65Seed == c.PrivateKey {
@@ -246,6 +253,9 @@ func (c *REALITYConfig) Build() (proto.Message, error) {
 		u.RawQuery = q.Encode()
 		config.SpiderX = u.String()
 		config.ServerName = c.ServerName
+		if enableECH && config.ServerName == "" {
+			return nil, errors.New(`REALITY client "enable-ech-splice" requires non-empty "serverName"`)
+		}
 	}
 	return config, nil
 }

@@ -253,10 +253,49 @@ func TestUnmaskECHSecurityGuards(t *testing.T) {
 	if _, err := MaskECHClientHello(orig, priv.PublicKey(), secret, coverSNI, SpliceTarget{AddrType: echAtypDomain, Domain: "www.example.com", Port: 0}, now); err == nil {
 		t.Fatal("expected port 0 rejection")
 	}
+	// 2001:2::/48 FakeIP refusal
+	if _, err := MaskECHClientHello(orig, priv.PublicKey(), secret, coverSNI, SpliceTarget{AddrType: echAtypIPv6, IP: netip.MustParseAddr("2001:2::5"), Port: 443}, now); err == nil {
+		t.Fatal("expected 2001:2::/48 FakeIP rejection")
+	}
+	if _, err := SpliceTargetFromDestination(xraynet.TCPDestination(xraynet.ParseAddress("2001:2::5"), 443)); err == nil {
+		t.Fatal("expected SpliceTargetFromDestination to reject 2001:2::5")
+	}
 	// TLS 1.2 refusal
 	tls12 := buildTestClientHello("www.example.com", false)
 	if _, err := MaskECHClientHello(tls12, priv.PublicKey(), secret, coverSNI, target, now); err == nil {
 		t.Fatal("expected TLS 1.2 ClientHello rejection")
+	}
+}
+
+func TestInspectClientFirstWriteAndEnableFlag(t *testing.T) {
+	priv, _ := ecdh.X25519().GenerateKey(rand.Reader)
+	disabled := NewSpliceHandler(
+		&Config{EnableEchSplice: false, SpliceSecret: "valid-secret-123"},
+		&goreality.Config{PrivateKey: priv, ServerNames: map[string]bool{"cover.example.com": true}},
+		func(ctx context.Context, dest xraynet.Destination) (io.ReadWriteCloser, error) { return nil, nil },
+	)
+	if disabled != nil {
+		t.Fatal("expected nil SpliceHandler when EnableEchSplice is false")
+	}
+
+	ch13 := buildTestClientHello("www.example.com", true)
+	if v, n, err := InspectClientFirstWrite(ch13); err != nil || v != FirstWriteTLS13 || n != len(ch13) {
+		t.Fatalf("TLS13 verdict=%v len=%d err=%v", v, n, err)
+	}
+	chPSK := buildTestClientHello("www.example.com", true, tlsExtension{typ: extPreSharedKey, data: []byte{0, 2, 1, 2}})
+	if v, _, err := InspectClientFirstWrite(chPSK); err != nil || v != FirstWriteBypassTLS13 {
+		t.Fatalf("PSK verdict=%v err=%v", v, err)
+	}
+	chED := buildTestClientHello("www.example.com", true, tlsExtension{typ: extEarlyData, data: nil})
+	if v, _, err := InspectClientFirstWrite(chED); err != nil || v != FirstWriteBypassTLS13 {
+		t.Fatalf("early_data verdict=%v err=%v", v, err)
+	}
+	ch12 := buildTestClientHello("www.example.com", false)
+	if v, _, err := InspectClientFirstWrite(ch12); err != nil || v != FirstWriteTLSNon13 {
+		t.Fatalf("TLS12 verdict=%v err=%v", v, err)
+	}
+	if v, _, err := InspectClientFirstWrite([]byte("GET / HTTP/1.1\r\n\r\n")); err != nil || v != FirstWriteNonTLS {
+		t.Fatalf("HTTP verdict=%v err=%v", v, err)
 	}
 }
 
@@ -322,7 +361,7 @@ func TestSpliceHandlerPassThroughAndDowngrade(t *testing.T) {
 	coverSNI := "cover.example.com"
 
 	handler := NewSpliceHandler(
-		&Config{SpliceSecret: secret, SpliceMaxTimeDiff: 30000},
+		&Config{EnableEchSplice: true, SpliceSecret: secret, SpliceMaxTimeDiff: 30000},
 		&goreality.Config{PrivateKey: priv, ServerNames: map[string]bool{coverSNI: true}},
 		func(ctx context.Context, dest xraynet.Destination) (io.ReadWriteCloser, error) {
 			var d stdnet.Dialer
@@ -480,7 +519,7 @@ func TestSpliceHandlerPassThroughAndDowngrade(t *testing.T) {
 	// 5. SpliceHandlerWithDispatcher verifies DispatchLink + CanSpliceCopy flip on ServerHello.
 	var canSpliceAtEnd int
 	dispHandler := NewSpliceHandlerWithDispatcher(
-		&Config{SpliceSecret: secret, SpliceMaxTimeDiff: 30000},
+		&Config{EnableEchSplice: true, SpliceSecret: secret, SpliceMaxTimeDiff: 30000},
 		&goreality.Config{PrivateKey: priv, ServerNames: map[string]bool{coverSNI: true}},
 		func(dest xraynet.Destination, rawConn xraynet.Conn, makeLink func(xraynet.Conn, context.CancelFunc) (*session.Inbound, *transport.Link, func())) error {
 			ctx, cancel := context.WithCancel(context.Background())
