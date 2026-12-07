@@ -185,10 +185,11 @@ type VisionReader struct {
 
 	// internal
 	directReadCounter stats.Counter
+	uplinkRecords     *visionUplinkRecords
 }
 
 func NewVisionReader(reader buf.Reader, trafficState *TrafficState, isUplink bool, ctx context.Context, conn net.Conn, input *bytes.Reader, rawInput **bytes.Buffer, ob *session.Outbound) *VisionReader {
-	return &VisionReader{
+	w := &VisionReader{
 		Reader:       reader,
 		trafficState: trafficState,
 		ctx:          ctx,
@@ -198,11 +199,19 @@ func NewVisionReader(reader buf.Reader, trafficState *TrafficState, isUplink boo
 		rawInput:     rawInput,
 		ob:           ob,
 	}
+	if _, ok := stat.TryUnwrapStatsConn(conn).(*reality.Conn); isUplink && ok {
+		w.uplinkRecords = new(visionUplinkRecords)
+	}
+	return w
 }
 
 func (w *VisionReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
+	records := w.uplinkRecords
+	if records != nil && records.err != nil {
+		return nil, records.err
+	}
 	buffer, err := w.Reader.ReadMultiBuffer()
-	if buffer.IsEmpty() {
+	if buffer.IsEmpty() && (records == nil || !w.trafficState.Inbound.UplinkReaderDirectCopy) {
 		return buffer, err
 	}
 
@@ -229,19 +238,49 @@ func (w *VisionReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 		if w.directReadCounter != nil {
 			w.directReadCounter.Add(int64(buffer.Len()))
 		}
+		if records != nil {
+			return w.validateDirectUplink(buffer, err)
+		}
 		return buffer, err
 	}
 
 	if *withinPaddingBuffers || w.trafficState.NumberOfPacketToFilter > 0 {
+		wasPadded := *withinPaddingBuffers
+		var directEnded, directTrailing bool
+		var trailing *bool
+		if records != nil {
+			trailing = &directTrailing
+		}
 		mb2 := make(buf.MultiBuffer, 0, len(buffer))
 		for _, b := range buffer {
-			newbuffer := XtlsUnpadding(b, w.trafficState, w.isUplink, w.ctx)
+			if directEnded {
+				directTrailing = directTrailing || !b.IsEmpty()
+				b.Release()
+				continue
+			}
+			newbuffer := xtlsUnpadding(b, w.trafficState, w.isUplink, w.ctx, trailing)
 			if newbuffer.Len() > 0 {
 				mb2 = append(mb2, newbuffer)
+			} else {
+				newbuffer.Release()
+			}
+			if records != nil {
+				state := &w.trafficState.Inbound
+				directEnded = state.CurrentCommand == int(CommandPaddingDirect) && state.RemainingCommand == -1
 			}
 		}
 		buffer = mb2
-		if *remainingContent > 0 || *remainingPadding > 0 || *currentCommand == 0 {
+		if records != nil && wasPadded {
+			for _, b := range buffer {
+				records.scan(b.Bytes(), false)
+			}
+		}
+		if directEnded && (!wasPadded || directTrailing || !records.atCiphertextBoundary() || w.input.Len() != 0) {
+			buf.ReleaseMulti(buffer)
+			return nil, w.rejectDirectUplink(errVisionDirectBoundary)
+		}
+		if *remainingContent > 0 || *remainingPadding > 0 || *currentCommand == 0 ||
+			(records != nil && *currentCommand == int(CommandPaddingDirect) && !directEnded) {
 			*withinPaddingBuffers = true
 		} else if *currentCommand == 1 {
 			*withinPaddingBuffers = false
@@ -264,9 +303,10 @@ func (w *VisionReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 		*w.input = bytes.Reader{} // release memory
 		w.input = nil
 
+		var rawBuffer buf.MultiBuffer
 		if raw := *w.rawInput; raw != nil {
 			if rawInputBuffer, err := buf.ReadFrom(raw); err == nil && !rawInputBuffer.IsEmpty() {
-				buffer, _ = buf.MergeMulti(buffer, rawInputBuffer)
+				rawBuffer = rawInputBuffer
 			}
 			// *raw = bytes.Buffer{} // may not be suitable for Go 1.27.3+
 		}
@@ -284,6 +324,10 @@ func (w *VisionReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 		readerConn, readCounter, _ := UnwrapRawConn(w.conn)
 		w.directReadCounter = readCounter
 		w.Reader = buf.NewReader(readerConn)
+		if records != nil {
+			rawBuffer, err = w.validateDirectUplink(rawBuffer, err)
+		}
+		buffer, _ = buf.MergeMulti(buffer, rawBuffer)
 	}
 	return buffer, err
 }
@@ -301,6 +345,7 @@ type VisionWriter struct {
 	// internal
 	writeOnceUserUUID  []byte
 	directWriteCounter stats.Counter
+	records            visionTLSRecords
 
 	testseed []uint32
 }
@@ -362,19 +407,23 @@ func (w *VisionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 		if len(mb) == 1 && mb[0] == nil {
 			mb[0] = XtlsPadding(nil, CommandPaddingContinue, &w.writeOnceUserUUID, true, w.ctx, w.testseed) // we do a long padding to hide vless header
 		} else {
-			isComplete := IsCompleteRecord(mb)
+			for _, b := range mb {
+				if !b.IsEmpty() {
+					w.records.scan(b.Bytes(), false)
+				}
+			}
+			canDirect := w.trafficState.EnableXtls && !mb.IsEmpty() && w.records.atCiphertextBoundary()
+			isComplete := !w.trafficState.EnableXtls && IsCompleteRecord(mb)
 			mb = ReshapeMultiBuffer(w.ctx, mb)
 			longPadding := w.trafficState.IsTLS
 			for i, b := range mb {
-				if w.trafficState.IsTLS && b.Len() >= 6 && bytes.Equal(TlsApplicationDataStart, b.BytesTo(3)) && isComplete {
-					if w.trafficState.EnableXtls {
-						*switchToDirectCopy = true
-					}
+				if canDirect || (isComplete && w.trafficState.IsTLS && b.Len() >= 6 && bytes.Equal(TlsApplicationDataStart, b.BytesTo(3))) {
 					var command byte = CommandPaddingContinue
 					if i == len(mb)-1 {
 						command = CommandPaddingEnd
-						if w.trafficState.EnableXtls {
+						if canDirect {
 							command = CommandPaddingDirect
+							*switchToDirectCopy = true
 						}
 					}
 					mb[i] = XtlsPadding(b, command, &w.writeOnceUserUUID, true, w.ctx, w.testseed)
@@ -389,9 +438,6 @@ func (w *VisionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 				var command byte = CommandPaddingContinue
 				if i == len(mb)-1 && !*isPadding {
 					command = CommandPaddingEnd
-					if w.trafficState.EnableXtls {
-						command = CommandPaddingDirect
-					}
 				}
 				mb[i] = XtlsPadding(b, command, &w.writeOnceUserUUID, longPadding, w.ctx, w.testseed)
 			}
@@ -538,6 +584,10 @@ func XtlsPadding(b *buf.Buffer, command byte, userUUID *[]byte, longPadding bool
 
 // XtlsUnpadding remove padding and parse command
 func XtlsUnpadding(b *buf.Buffer, s *TrafficState, isUplink bool, ctx context.Context) *buf.Buffer {
+	return xtlsUnpadding(b, s, isUplink, ctx, nil)
+}
+
+func xtlsUnpadding(b *buf.Buffer, s *TrafficState, isUplink bool, ctx context.Context, directTrailing *bool) *buf.Buffer {
 	var remainingCommand *int32
 	var remainingContent *int32
 	var remainingPadding *int32
@@ -609,7 +659,11 @@ func XtlsUnpadding(b *buf.Buffer, s *TrafficState, isUplink bool, ctx context.Co
 				*remainingContent = -1
 				*remainingPadding = -1
 				if b.Len() > 0 { // shouldn't happen
-					newbuffer.Write(b.Bytes())
+					if directTrailing != nil && *currentCommand == int(CommandPaddingDirect) {
+						*directTrailing = true
+					} else {
+						newbuffer.Write(b.Bytes())
+					}
 				}
 				break
 			}
