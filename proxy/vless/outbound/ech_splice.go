@@ -191,100 +191,148 @@ func (b *echCircuitBreaker) recordFailure(now time.Time) (bool, time.Duration) {
 	return false, 0
 }
 
-const (
-	postSHNeedMore = iota
-	postSHHandshakeOK
-	postSHFatalAlert
-)
-
-func isPostSHFatalAlertDesc(desc byte) bool {
-	switch desc {
-	case 10, 20, 40, 46, 47, 50, 51, 112:
-		return true
-	default:
-		return false
-	}
+type postSHTracker struct {
+	settled     bool
+	shDelivered bool
+	uplinkBytes int
+	appRecords  int
+	skipBytes   int
+	pending     []byte
+	splicedAt   time.Time
 }
 
-func inspectPostSHUplink(data []byte) int {
-	pos := 0
-	for pos < len(data) {
-		ct := data[pos]
-		if ct != 0x14 && ct != 0x15 {
-			return postSHHandshakeOK
-		}
-		if pos+5 > len(data) {
-			return postSHNeedMore
-		}
-		verMajor, verMinor := data[pos+1], data[pos+2]
-		if verMajor != 0x03 || verMinor < 0x01 || verMinor > 0x04 {
-			return postSHHandshakeOK
-		}
-		recLen := int(data[pos+3])<<8 | int(data[pos+4])
-		if ct == 0x14 && recLen == 1 {
-			if pos+6 > len(data) {
-				return postSHNeedMore
+func (t *postSHTracker) feed(p []byte) (settledNow bool, isFailure bool) {
+	if t.settled || len(p) == 0 {
+		return false, false
+	}
+	t.uplinkBytes += len(p)
+	b := p
+	if len(t.pending) > 0 {
+		merged := make([]byte, len(t.pending)+len(p))
+		copy(merged, t.pending)
+		copy(merged[len(t.pending):], p)
+		t.pending = nil
+		b = merged
+	}
+	for len(b) > 0 {
+		if t.skipBytes > 0 {
+			n := t.skipBytes
+			if n > len(b) {
+				n = len(b)
 			}
-			pos += 6
+			t.skipBytes -= n
+			b = b[n:]
+			continue
+		}
+		ct := b[0]
+		if ct != 0x14 && ct != 0x15 && ct != 0x17 {
+			t.settled = true
+			return true, false
+		}
+		if len(b) < 5 {
+			t.pending = append([]byte(nil), b...)
+			break
+		}
+		if b[1] != 0x03 || b[2] < 0x01 || b[2] > 0x04 {
+			t.settled = true
+			return true, false
+		}
+		recLen := int(b[3])<<8 | int(b[4])
+		if ct == 0x14 {
+			if recLen != 1 {
+				t.settled = true
+				return true, false
+			}
+			if len(b) < 6 {
+				t.pending = append([]byte(nil), b...)
+				break
+			}
+			b = b[6:]
 			continue
 		}
 		if ct == 0x15 {
 			if recLen != 2 {
-				return postSHHandshakeOK
+				t.settled = true
+				return true, false
 			}
-			if pos+7 > len(data) {
-				return postSHNeedMore
+			if len(b) < 7 {
+				t.pending = append([]byte(nil), b...)
+				break
 			}
-			if data[pos+5] == 0x02 && isPostSHFatalAlertDesc(data[pos+6]) {
-				return postSHFatalAlert
+			t.settled = true
+			if b[5] == 0x02 && b[6] != 0x00 {
+				return true, true
 			}
-			return postSHHandshakeOK
+			return true, false
 		}
-		return postSHHandshakeOK
+		// ct == 0x17: ApplicationData / encrypted TLS 1.3 handshake or alert.
+		t.appRecords++
+		if t.appRecords == 1 && recLen >= 17 && recLen <= 24 {
+			t.settled = true
+			return true, true
+		}
+		if t.appRecords >= 2 || t.uplinkBytes > 128 {
+			t.settled = true
+			return true, false
+		}
+		totalRec := 5 + recLen
+		if len(b) >= totalRec {
+			b = b[totalRec:]
+		} else {
+			t.skipBytes = totalRec - len(b)
+			b = nil
+		}
 	}
-	return postSHNeedMore
+	if t.uplinkBytes > 128 {
+		t.settled = true
+		return true, false
+	}
+	return false, false
+}
+
+func (t *postSHTracker) onTeardown(now time.Time) bool {
+	if t.settled {
+		return false
+	}
+	t.settled = true
+	return t.shDelivered && t.uplinkBytes > 0 && t.appRecords <= 1 && t.uplinkBytes <= 128 && now.Sub(t.splicedAt) < 5*time.Second
 }
 
 type postSHInspectWriter struct {
 	ctx     context.Context
 	raw     buf.Writer
 	cb      *echCircuitBreaker
-	done    bool
-	pending []byte
+	tracker postSHTracker
 }
 
 func (w *postSHInspectWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
-	if !w.done && w.cb != nil {
+	if !w.tracker.settled && w.cb != nil {
 		for _, b := range mb {
 			if b.Len() == 0 {
 				continue
 			}
-			need := 64 - len(w.pending)
-			if need <= 0 {
-				break
-			}
-			bytesSlice := b.Bytes()
-			if len(bytesSlice) > need {
-				bytesSlice = bytesSlice[:need]
-			}
-			w.pending = append(w.pending, bytesSlice...)
-		}
-		if len(w.pending) > 0 {
-			verdict := inspectPostSHUplink(w.pending)
-			if verdict == postSHFatalAlert {
-				w.done = true
-				w.pending = nil
-				if opened, openFor := w.cb.recordFailure(time.Now()); opened {
-					errors.LogWarning(w.ctx, "REALITY ECH-Splice: post-ServerHello fatal TLS alert (possible config/secret mismatch or cover-site hijack); opening circuit breaker for ", openFor)
+			settledNow, isFailure := w.tracker.feed(b.Bytes())
+			if settledNow {
+				if isFailure {
+					if opened, openFor := w.cb.recordFailure(time.Now()); opened {
+						errors.LogWarning(w.ctx, "REALITY ECH-Splice: post-ServerHello fatal TLS alert (possible config/secret mismatch or cover-site hijack); opening circuit breaker for ", openFor)
+					}
+				} else {
+					w.cb.recordSuccess()
 				}
-			} else if verdict == postSHHandshakeOK || len(w.pending) >= 64 {
-				w.done = true
-				w.pending = nil
-				w.cb.recordSuccess()
+				break
 			}
 		}
 	}
 	return w.raw.WriteMultiBuffer(mb)
+}
+
+func (w *postSHInspectWriter) checkTeardown(now time.Time) {
+	if w.cb != nil && w.tracker.onTeardown(now) {
+		if opened, openFor := w.cb.recordFailure(now); opened {
+			errors.LogWarning(w.ctx, "REALITY ECH-Splice: post-ServerHello early teardown (possible config/secret mismatch or cover-site hijack); opening circuit breaker for ", openFor)
+		}
+	}
 }
 
 type echSpliceClientState struct {
@@ -670,6 +718,10 @@ func (h *Handler) tryProcessECHSplice(
 		ctx: ctx,
 		raw: buf.NewWriter(rawConn),
 		cb:  h.echSplice.cb,
+		tracker: postSHTracker{
+			shDelivered: true,
+			splicedAt:   time.Now(),
+		},
 	}
 	uplink := func() error {
 		defer timer.SetTimeout(sessionPolicy.Timeouts.DownlinkOnly)
@@ -702,7 +754,9 @@ func (h *Handler) tryProcessECHSplice(
 		return nil
 	}
 
-	if rErr := task.Run(relayCtx, uplink, task.OnSuccess(downlink, task.Close(link.Writer))); rErr != nil {
+	rErr := task.Run(relayCtx, uplink, task.OnSuccess(downlink, task.Close(link.Writer)))
+	uplinkWriter.checkTeardown(time.Now())
+	if rErr != nil {
 		if downlinkDone.Load() && goerrors.Is(errors.Cause(rErr), io.ErrClosedPipe) {
 			return true, nil, false, false, nil
 		}

@@ -407,14 +407,34 @@ func TestXrayPostSHCircuitBreakerAndPrefixReaderRace(t *testing.T) {
 		t.Fatal("expected recordSuccess to reset circuit breaker")
 	}
 
-	// postSHInspectWriter detects fatal bad_record_mac after optional 6B CCS.
+	// postSHTracker detects plaintext fatal alerts, 19B TLS 1.3 encrypted alerts, and early teardown,
+	// while normal 2-record TLS 1.3 (ClientFinished + HTTP GET) settles as success.
+	var tr1 postSHTracker
 	ccs := []byte{0x14, 0x03, 0x03, 0x00, 0x01, 0x01}
 	fatalAlert := []byte{0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 20}
-	if v := inspectPostSHUplink(append(ccs, fatalAlert...)); v != postSHFatalAlert {
-		t.Fatalf("expected postSHFatalAlert after CCS+alert, got %d", v)
+	if settled, fail := tr1.feed(append(append([]byte{}, ccs...), fatalAlert...)); !settled || !fail {
+		t.Fatalf("expected plaintext fatal alert after CCS to fail, got settled=%v fail=%v", settled, fail)
 	}
-	if v := inspectPostSHUplink([]byte{0x14, 0x03, 0x03, 0x00, 0x01, 0x01, 0x17, 0x03, 0x03, 0x00, 0x05}); v != postSHHandshakeOK {
-		t.Fatalf("expected postSHHandshakeOK after CCS+0x17, got %d", v)
+	var trEnc postSHTracker
+	encAlert := append([]byte{0x17, 0x03, 0x03, 0x00, 19}, make([]byte, 19)...)
+	if settled, fail := trEnc.feed(append(append([]byte{}, ccs...), encAlert...)); !settled || !fail {
+		t.Fatalf("expected 19B encrypted alert to fail, got settled=%v fail=%v", settled, fail)
+	}
+	trEarly := postSHTracker{shDelivered: true, splicedAt: time.Now()}
+	finOnly := append([]byte{0x17, 0x03, 0x03, 0x00, 69}, make([]byte, 69)...)
+	if settled, _ := trEarly.feed(append(append([]byte{}, ccs...), finOnly...)); settled {
+		t.Fatal("single ClientFinished should await 2nd record or teardown")
+	}
+	if !trEarly.onTeardown(time.Now()) {
+		t.Fatal("expected early teardown after single ClientFinished to trip")
+	}
+	var trOK postSHTracker
+	httpGetRec := append([]byte{0x17, 0x03, 0x03, 0x00, 60}, make([]byte, 60)...)
+	if settled, _ := trOK.feed(append(append([]byte{}, ccs...), finOnly...)); settled {
+		t.Fatal("1st record should not settle yet")
+	}
+	if settled, fail := trOK.feed(httpGetRec); !settled || fail {
+		t.Fatalf("expected 2nd 0x17 HTTP GET record to settle as success, got settled=%v fail=%v", settled, fail)
 	}
 
 	// Concurrent ReadMultiBuffer and Interrupt on prefixMultiBufferReader under -race.
