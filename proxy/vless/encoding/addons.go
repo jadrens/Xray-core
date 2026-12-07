@@ -68,7 +68,17 @@ func EncodeBodyAddons(writer buf.Writer, request *protocol.RequestHeader, reques
 		return NewMultiLengthPacketWriter(writer)
 	}
 	if requestAddons.Flow == vless.XRV {
-		return proxy.NewVisionWriter(writer, state, isUplink, context, conn, ob, request.User.Account.(*vless.MemoryAccount).Testseed)
+		account := request.User.Account.(*vless.MemoryAccount)
+		vision := proxy.NewVisionWriter(writer, state, isUplink, context, conn, ob, account.Testseed)
+		if seed := account.VisionSeed; seed != nil {
+			vision.SetVisionSeed(proxy.VisionSeedConfig{
+				RegularMin: seed.RegularMin, RegularMax: seed.RegularMax,
+				LongMin: seed.LongMin, LongMax: seed.LongMax,
+				DelayMinMs: seed.DelayMinMs, DelayMaxMs: seed.DelayMaxMs,
+				IntervalMs: seed.IntervalMs, Packets: seed.Packets,
+			})
+		}
+		return vision
 	}
 	return writer
 }

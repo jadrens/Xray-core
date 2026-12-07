@@ -28,4 +28,16 @@ message Account {
 
   uint32 testpre = 8;
   repeated uint32 testseed = 9;
+  VisionSeedConfig vision_seed = 10;
+}
+
+message VisionSeedConfig {
+  uint32 regular_min = 1;
+  uint32 regular_max = 2;
+  uint32 long_min = 3;
+  uint32 long_max = 4;
+  uint32 delay_min_ms = 5;
+  uint32 delay_max_ms = 6;
+  uint32 interval_ms = 7;
+  uint32 packets = 8;
 }

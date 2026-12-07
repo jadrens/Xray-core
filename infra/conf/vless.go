@@ -30,6 +30,47 @@ type VLessInboundFallback struct {
 	Xver uint64          `json:"xver"`
 }
 
+type VLessVisionSeedConfig struct {
+	RegularMin uint32 `json:"regularMin"`
+	RegularMax uint32 `json:"regularMax"`
+	LongMin    uint32 `json:"longMin"`
+	LongMax    uint32 `json:"longMax"`
+	DelayMinMs uint32 `json:"delayMinMs"`
+	DelayMaxMs uint32 `json:"delayMaxMs"`
+	IntervalMs uint32 `json:"intervalMs"`
+	Packets    uint32 `json:"packets"`
+}
+
+func (c *VLessVisionSeedConfig) build() *vless.VisionSeedConfig {
+	if c == nil {
+		return nil
+	}
+	return &vless.VisionSeedConfig{
+		RegularMin: c.RegularMin,
+		RegularMax: c.RegularMax,
+		LongMin:    c.LongMin,
+		LongMax:    c.LongMax,
+		DelayMinMs: c.DelayMinMs,
+		DelayMaxMs: c.DelayMaxMs,
+		IntervalMs: c.IntervalMs,
+		Packets:    c.Packets,
+	}
+}
+
+func decodeVLessAccount(rawUser json.RawMessage, account *vless.Account) error {
+	entry := struct {
+		*vless.Account
+		VisionSeed *VLessVisionSeedConfig `json:"visionSeed"`
+	}{Account: account}
+	if err := json.Unmarshal(rawUser, &entry); err != nil {
+		return err
+	}
+	if entry.VisionSeed != nil {
+		account.VisionSeed = entry.VisionSeed.build()
+	}
+	return nil
+}
+
 type VLessInboundConfig struct {
 	Users      []json.RawMessage       `json:"users"`
 	Clients    []json.RawMessage       `json:"clients"`
@@ -37,6 +78,7 @@ type VLessInboundConfig struct {
 	Fallbacks  []*VLessInboundFallback `json:"fallbacks"`
 	Flow       string                  `json:"flow"`
 	Testseed   []uint32                `json:"testseed"`
+	VisionSeed *VLessVisionSeedConfig  `json:"visionSeed"`
 }
 
 // Build implements Buildable
@@ -59,7 +101,7 @@ func (c *VLessInboundConfig) Build() (proto.Message, error) {
 			return errors.New(`VLESS users: invalid user`).Base(err)
 		}
 		account := new(vless.Account)
-		if err := json.Unmarshal(rawUser, account); err != nil {
+		if err := decodeVLessAccount(rawUser, account); err != nil {
 			return errors.New(`VLESS users: invalid user`).Base(err)
 		}
 
@@ -79,6 +121,12 @@ func (c *VLessInboundConfig) Build() (proto.Message, error) {
 
 		if len(account.Testseed) < 4 {
 			account.Testseed = c.Testseed
+		}
+		if account.VisionSeed == nil {
+			account.VisionSeed = c.VisionSeed.build()
+		}
+		if err := account.VisionSeed.Validate(account.Flow); err != nil {
+			return err
 		}
 
 		if account.Encryption != "" {
@@ -243,18 +291,19 @@ type VLessOutboundVnext struct {
 }
 
 type VLessOutboundConfig struct {
-	Address    *Address              `json:"address"`
-	Port       uint16                `json:"port"`
-	Level      uint32                `json:"level"`
-	Email      string                `json:"email"`
-	Id         string                `json:"id"`
-	Flow       string                `json:"flow"`
-	Seed       string                `json:"seed"`
-	Encryption string                `json:"encryption"`
-	Reverse    *VLessReverseConfig   `json:"reverse"`
-	Testpre    uint32                `json:"testpre"`
-	Testseed   []uint32              `json:"testseed"`
-	Vnext      []*VLessOutboundVnext `json:"vnext"`
+	Address    *Address               `json:"address"`
+	Port       uint16                 `json:"port"`
+	Level      uint32                 `json:"level"`
+	Email      string                 `json:"email"`
+	Id         string                 `json:"id"`
+	Flow       string                 `json:"flow"`
+	Seed       string                 `json:"seed"`
+	Encryption string                 `json:"encryption"`
+	Reverse    *VLessReverseConfig    `json:"reverse"`
+	Testpre    uint32                 `json:"testpre"`
+	Testseed   []uint32               `json:"testseed"`
+	VisionSeed *VLessVisionSeedConfig `json:"visionSeed"`
+	Vnext      []*VLessOutboundVnext  `json:"vnext"`
 }
 
 // Build implements Buildable
@@ -309,7 +358,7 @@ func (c *VLessOutboundConfig) Build() (proto.Message, error) {
 				account.Testpre = c.Testpre
 				account.Testseed = c.Testseed
 			} else {
-				if err := json.Unmarshal(rawUser, account); err != nil {
+				if err := decodeVLessAccount(rawUser, account); err != nil {
 					return nil, errors.New(`VLESS users: invalid user`).Base(err)
 				}
 				// validateOutboundTransportSecurity needs to see these
@@ -331,6 +380,13 @@ func (c *VLessOutboundConfig) Build() (proto.Message, error) {
 			case vless.XRV, vless.XRV + "-udp443":
 			default:
 				return nil, errors.New(`VLESS users: "flow" doesn't support "` + account.Flow + `" in this version`)
+			}
+
+			if account.VisionSeed == nil {
+				account.VisionSeed = c.VisionSeed.build()
+			}
+			if err := account.VisionSeed.Validate(account.Flow); err != nil {
+				return nil, err
 			}
 
 			if !func() bool {

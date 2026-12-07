@@ -303,6 +303,7 @@ type VisionWriter struct {
 	directWriteCounter stats.Counter
 
 	testseed []uint32
+	seed     *visionSeed
 }
 
 func NewVisionWriter(writer buf.Writer, trafficState *TrafficState, isUplink bool, ctx context.Context, conn net.Conn, ob *session.Outbound, testseed []uint32) *VisionWriter {
@@ -358,9 +359,10 @@ func (w *VisionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 		XtlsFilterTls(mb, w.trafficState, w.ctx)
 	}
 
+	seedFrames := 0
 	if *isPadding {
 		if len(mb) == 1 && mb[0] == nil {
-			mb[0] = XtlsPadding(nil, CommandPaddingContinue, &w.writeOnceUserUUID, true, w.ctx, w.testseed) // we do a long padding to hide vless header
+			mb[0] = w.pad(nil, CommandPaddingContinue, true, &seedFrames) // Hide the VLESS header.
 		} else {
 			isComplete := IsCompleteRecord(mb)
 			mb = ReshapeMultiBuffer(w.ctx, mb)
@@ -377,13 +379,13 @@ func (w *VisionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 							command = CommandPaddingDirect
 						}
 					}
-					mb[i] = XtlsPadding(b, command, &w.writeOnceUserUUID, true, w.ctx, w.testseed)
+					mb[i] = w.pad(b, command, true, &seedFrames)
 					*isPadding = false // padding going to end
 					longPadding = false
 					continue
 				} else if !w.trafficState.IsTLS12orAbove && w.trafficState.NumberOfPacketToFilter <= 1 { // For compatibility with earlier vision receiver, we finish padding 1 packet early
 					*isPadding = false
-					mb[i] = XtlsPadding(b, CommandPaddingEnd, &w.writeOnceUserUUID, longPadding, w.ctx, w.testseed)
+					mb[i] = w.pad(b, CommandPaddingEnd, longPadding, &seedFrames)
 					break
 				}
 				var command byte = CommandPaddingContinue
@@ -393,11 +395,11 @@ func (w *VisionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 						command = CommandPaddingDirect
 					}
 				}
-				mb[i] = XtlsPadding(b, command, &w.writeOnceUserUUID, longPadding, w.ctx, w.testseed)
+				mb[i] = w.pad(b, command, longPadding, &seedFrames)
 			}
 		}
 	}
-	if err := w.Writer.WriteMultiBuffer(mb); err != nil {
+	if err := w.writeFrames(mb, seedFrames); err != nil {
 		return err
 	}
 	if spliceReadyInbound != nil && spliceReadyInbound.CanSpliceCopy == 2 {
@@ -520,6 +522,10 @@ func XtlsPadding(b *buf.Buffer, command byte, userUUID *[]byte, longPadding bool
 	if paddingLen > buf.Size-21-contentLen {
 		paddingLen = buf.Size - 21 - contentLen
 	}
+	return writeVisionFrame(b, command, userUUID, contentLen, paddingLen, ctx)
+}
+
+func writeVisionFrame(b *buf.Buffer, command byte, userUUID *[]byte, contentLen, paddingLen int32, ctx context.Context) *buf.Buffer {
 	newbuffer := buf.New()
 	if userUUID != nil {
 		newbuffer.Write(*userUUID)
