@@ -15,6 +15,7 @@ import (
 	"math/big"
 	stdnet "net"
 	"net/netip"
+	"sync"
 	"testing"
 	"time"
 
@@ -339,7 +340,7 @@ func TestXrayOutboundECHSpliceEnableFlagAndE2E(t *testing.T) {
 	_ = upW2.Close()
 
 	ob12 := &session.Outbound{Target: net.TCPDestination(net.DomainAddress("origin12.test"), net.Port(port12))}
-	handled12, replay12, dXTLS12, err12 := h.tryProcessECHSplice(
+	handled12, replay12, dXTLS12, timedOut12, err12 := h.tryProcessECHSplice(
 		context.Background(),
 		&transport.Link{Reader: upR2, Writer: dnW2},
 		dialer,
@@ -347,9 +348,9 @@ func TestXrayOutboundECHSpliceEnableFlagAndE2E(t *testing.T) {
 		ob12,
 		h.policyManager.ForLevel(0),
 	)
-	if err12 != nil || handled12 || !dXTLS12 || replay12 == nil {
-		t.Fatalf("expected TLS 1.2 downgrade fallback with disableXTLS=true & replayReader: handled=%v dXTLS=%v replay=%v err=%v",
-			handled12, dXTLS12, replay12 != nil, err12)
+	if err12 != nil || handled12 || dXTLS12 || timedOut12 || replay12 == nil {
+		t.Fatalf("expected 0-byte splice abort fallback with disableXTLS=false & replayReader: handled=%v dXTLS=%v timedOut=%v replay=%v err=%v",
+			handled12, dXTLS12, timedOut12, replay12 != nil, err12)
 	}
 	var replayed bytes.Buffer
 	for {
@@ -365,15 +366,18 @@ func TestXrayOutboundECHSpliceEnableFlagAndE2E(t *testing.T) {
 	if !bytes.Equal(replayed.Bytes(), chBytes) {
 		t.Fatalf("replayed ClientHello mismatch: got %d want %d", replayed.Len(), len(chBytes))
 	}
-	if !h.echSplice.nonTLS13.has(ob12.Target, time.Now()) {
-		t.Fatal("expected TLS 1.2 target to be cached in client nonTLS13 cache")
+	if !h.echSplice.skipSplice.has(ob12.Target, time.Now()) {
+		t.Fatal("expected ambiguous 0-byte EOF to set skipSplice cooldown")
+	}
+	if h.echSplice.nonTLS13.has(ob12.Target, time.Now()) {
+		t.Fatal("ambiguous 0-byte EOF MUST NOT poison nonTLS13 cache")
 	}
 
-	// 3. Server-speaks-first (client writes nothing within 500ms) -> clean non-blocking fallback.
+	// 3. Server-speaks-first (client writes nothing within 500ms) -> clean non-blocking fallback with firstWriteTimedOut=true.
 	upR3, upW3 := pipe.New(pipe.WithSizeLimit(64 * 1024))
 	_, dnW3 := pipe.New(pipe.WithSizeLimit(64 * 1024))
 	t.Cleanup(func() { _ = upW3.Close() })
-	handled3, _, dXTLS3, err3 := h.tryProcessECHSplice(
+	handled3, _, dXTLS3, timedOut3, err3 := h.tryProcessECHSplice(
 		context.Background(),
 		&transport.Link{Reader: upR3, Writer: dnW3},
 		dialer,
@@ -381,8 +385,66 @@ func TestXrayOutboundECHSpliceEnableFlagAndE2E(t *testing.T) {
 		&session.Outbound{Target: net.TCPDestination(net.DomainAddress("smtp.test"), 587)},
 		h.policyManager.ForLevel(0),
 	)
-	if err3 != nil || handled3 || dXTLS3 {
-		t.Fatalf("expected clean server-first timeout fallback: handled=%v dXTLS=%v err=%v", handled3, dXTLS3, err3)
+	if err3 != nil || handled3 || dXTLS3 || !timedOut3 {
+		t.Fatalf("expected clean server-first timeout fallback (firstWriteTimedOut=true): handled=%v dXTLS=%v timedOut=%v err=%v", handled3, dXTLS3, timedOut3, err3)
+	}
+}
+
+func TestXrayPostSHCircuitBreakerAndPrefixReaderRace(t *testing.T) {
+	cb := newECHCircuitBreaker()
+	now := time.Now()
+	if opened, _ := cb.recordFailure(now); opened {
+		t.Fatal("1 failure should not open circuit breaker")
+	}
+	if opened, openFor := cb.recordFailure(now.Add(5 * time.Second)); !opened || openFor <= 0 {
+		t.Fatalf("2 failures within 30s should open circuit breaker, got opened=%v openFor=%v", opened, openFor)
+	}
+	if !cb.isOpen(now.Add(10 * time.Second)) {
+		t.Fatal("expected circuit breaker open")
+	}
+	cb.recordSuccess()
+	if cb.isOpen(now.Add(10 * time.Second)) {
+		t.Fatal("expected recordSuccess to reset circuit breaker")
+	}
+
+	// postSHInspectWriter detects fatal bad_record_mac after optional 6B CCS.
+	ccs := []byte{0x14, 0x03, 0x03, 0x00, 0x01, 0x01}
+	fatalAlert := []byte{0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 20}
+	if v := inspectPostSHUplink(append(ccs, fatalAlert...)); v != postSHFatalAlert {
+		t.Fatalf("expected postSHFatalAlert after CCS+alert, got %d", v)
+	}
+	if v := inspectPostSHUplink([]byte{0x14, 0x03, 0x03, 0x00, 0x01, 0x01, 0x17, 0x03, 0x03, 0x00, 0x05}); v != postSHHandshakeOK {
+		t.Fatalf("expected postSHHandshakeOK after CCS+0x17, got %d", v)
+	}
+
+	// Concurrent ReadMultiBuffer and Interrupt on prefixMultiBufferReader under -race.
+	upR, upW := pipe.New(pipe.WithSizeLimit(16 * 1024))
+	defer upW.Close()
+	pr := newPrefixMultiBufferReader([]byte("hello-prefix"), upR, false).(*prefixMultiBufferReader)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		mb, _ := pr.ReadMultiBuffer()
+		buf.ReleaseMulti(mb)
+	}()
+	go func() {
+		defer wg.Done()
+		pr.Interrupt()
+	}()
+	wg.Wait()
+
+	// Non-FakeDNS private ULA IP does not hardBlock in resolveClientECHTarget.
+	inst, err := core.New(&core.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := inst.AddFeature(&mockFakeDNS{pools: []netip.Prefix{netip.MustParsePrefix("198.18.0.0/15")}}); err != nil {
+		t.Fatal(err)
+	}
+	_, _, okULA, hardBlockULA, _ := resolveClientECHTarget(inst, net.TCPDestination(net.IPAddress(netip.MustParseAddr("fc00::1").AsSlice()), 443))
+	if okULA || hardBlockULA {
+		t.Fatalf("non-FakeDNS ULA IP should neither splice nor hardBlock: ok=%v hardBlock=%v", okULA, hardBlockULA)
 	}
 }
 

@@ -15,6 +15,7 @@ import (
 	"math/big"
 	stdnet "net"
 	"net/netip"
+	"sync"
 	"testing"
 	"time"
 
@@ -23,13 +24,14 @@ import (
 	xraynet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/transport/internet/stat"
 )
 
 func buildTestClientHello(sni string, offersTLS13 bool, extraExts ...tlsExtension) []byte {
 	ch := &parsedClientHello{
 		recordVer:    [2]byte{0x03, 0x01},
 		legacyVer:    [2]byte{0x03, 0x03},
-		cipherSuites: []byte{0x13, 0x01, 0x13, 0x02, 0xc0, 0x2f},
+		cipherSuites: []byte{0x13, 0x01, 0x13, 0x02, 0xc0, 0x2b, 0xc0, 0x2f},
 		compression:  []byte{0x00},
 		sniExtIdx:    -1,
 		echExtIdx:    -1,
@@ -41,6 +43,10 @@ func buildTestClientHello(sni string, offersTLS13 bool, extraExts ...tlsExtensio
 	if sni != "" {
 		ch.extensions = append(ch.extensions, tlsExtension{typ: extServerName, data: encodeSNIExtension(sni)})
 	}
+	ch.extensions = append(ch.extensions,
+		tlsExtension{typ: 0x000a, data: []byte{0x00, 0x02, 0x00, 0x17}}, // secp256r1
+		tlsExtension{typ: 0x000d, data: []byte{0x00, 0x04, 0x04, 0x03, 0x08, 0x04}},
+	)
 	if offersTLS13 {
 		ch.extensions = append(ch.extensions, tlsExtension{
 			typ:  extSupportedVersions,
@@ -213,8 +219,8 @@ func TestClassifyServerHelloAndHRR(t *testing.T) {
 		t.Fatal("TLS 1.2 ServerHello should classify as shNonTLS13")
 	}
 	alert := []byte{0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28}
-	if classifyServerHello(alert) != shNonTLS13 {
-		t.Fatal("TLS Alert should classify as shNonTLS13")
+	if classifyServerHello(alert) != shAlert {
+		t.Fatal("TLS Alert should classify as shAlert")
 	}
 	if classifyServerHello(tls13SH[:len(tls13SH)-3]) != shIncomplete {
 		t.Fatal("truncated TLS 1.3 ServerHello should classify as shIncomplete")
@@ -605,4 +611,265 @@ func (c *clientHelloMaskConn) Write(p []byte) (int, error) {
 		return len(p), nil
 	}
 	return c.Conn.Write(p)
+}
+
+func makeRawServerHello(rnd [32]byte, tls13 bool, padExts int) []byte {
+	sh := make([]byte, 0, 64+padExts)
+	sh = append(sh, 0x03, 0x03)
+	sh = append(sh, rnd[:]...)
+	sh = append(sh, 0x00, 0x13, 0x01, 0x00)
+	var exts []byte
+	if tls13 {
+		exts = append(exts, 0x00, 0x2b, 0x00, 0x02, 0x03, 0x04)
+	}
+	if padExts > 0 {
+		exts = append(exts, 0x00, 0x15, byte(padExts>>8), byte(padExts))
+		exts = append(exts, make([]byte, padExts)...)
+	}
+	sh = append(sh, byte(len(exts)>>8), byte(len(exts)))
+	sh = append(sh, exts...)
+
+	hs := make([]byte, 4+len(sh))
+	hs[0] = 0x02
+	hs[1], hs[2], hs[3] = byte(len(sh)>>16), byte(len(sh)>>8), byte(len(sh))
+	copy(hs[4:], sh)
+	return hs
+}
+
+func wrapTLSRecord(typ byte, payload []byte) []byte {
+	rec := make([]byte, 5+len(payload))
+	rec[0], rec[1], rec[2] = typ, 0x03, 0x03
+	binary.BigEndian.PutUint16(rec[3:5], uint16(len(payload)))
+	copy(rec[5:], payload)
+	return rec
+}
+
+func TestECHSpliceSecurityAndValidationEdgeCases(t *testing.T) {
+	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret := "edge-case-secret-012345"
+	now := time.Unix(1770000000, 0)
+	ch := buildTestClientHello("www.example.com", true)
+
+	badTargets := []SpliceTarget{
+		{AddrType: echAtypDomain, Domain: "v1.mux.cool", Port: 443},
+		{AddrType: echAtypDomain, Domain: "V1.MUX.COOL.", Port: 443},
+		{AddrType: echAtypDomain, Domain: "v1.rvs.cool", Port: 443},
+		{AddrType: echAtypDomain, Domain: "::ffff:198.18.0.1", Port: 443},
+		{AddrType: echAtypDomain, Domain: "fc00::1%eth0", Port: 443},
+		{AddrType: echAtypDomain, Domain: "[fc00::1]", Port: 443},
+		{AddrType: echAtypIPv6, IP: netip.MustParseAddr("::ffff:198.18.0.1"), Port: 443},
+		{AddrType: echAtypIPv6, IP: netip.MustParseAddr("fe80::1%eth0"), Port: 443},
+		{AddrType: echAtypIPv6, IP: netip.MustParseAddr("2001:2::1"), Port: 443},
+	}
+	for _, tgt := range badTargets {
+		if err := validateTargetHost(tgt); err == nil {
+			t.Fatalf("expected validateTargetHost to reject %+v", tgt)
+		}
+		if _, err := MaskECHClientHello(ch, priv.PublicKey(), secret, "cover.example.com", tgt, now); err == nil {
+			t.Fatalf("expected MaskECHClientHello to reject target %+v", tgt)
+		}
+	}
+
+	// Reject IP literal or invalid characters in coverSNI.
+	for _, badCover := range []string{"", "1.1.1.1", "2606:4700::1", "cover.test/path", "bad[1].test"} {
+		if _, err := MaskECHClientHello(ch, priv.PublicKey(), secret, badCover, SpliceTarget{AddrType: echAtypDomain, Domain: "www.example.com", Port: 443}, now); err == nil {
+			t.Fatalf("expected MaskECHClientHello to reject coverSNI %q", badCover)
+		}
+	}
+
+	// Reject duplicate extECH and empty SNI extension.
+	dupECH := buildTestClientHello("www.example.com", true,
+		tlsExtension{typ: extECH, data: []byte{1, 2, 3, 4}},
+		tlsExtension{typ: extECH, data: []byte{5, 6, 7, 8}},
+	)
+	if _, err := parseClientHello(dupECH); err == nil {
+		t.Fatal("expected parseClientHello to reject duplicate extECH")
+	}
+	emptySNI := buildTestClientHello("", true, tlsExtension{typ: extServerName, data: []byte{0x00, 0x00}})
+	if _, err := parseClientHello(emptySNI); err == nil {
+		t.Fatal("expected parseClientHello to reject empty SNI list")
+	}
+
+	// Exact 16384 record boundary in serializeWithECHOffset.
+	maxBodyCH := &parsedClientHello{
+		recordVer:    [2]byte{0x03, 0x01},
+		legacyVer:    [2]byte{0x03, 0x03},
+		cipherSuites: []byte{0x13, 0x01},
+		compression:  []byte{0x00},
+		sniExtIdx:    -1,
+		echExtIdx:    -1,
+		offersTLS13:  true,
+	}
+	baseRaw, err := maxBodyCH.serialize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseBodyLen := len(baseRaw) - 9
+	padNeeded := (16384 - 4) - (baseBodyLen + 4)
+	maxBodyCH.extensions = []tlsExtension{{typ: extPadding, data: make([]byte, padNeeded)}}
+	exactRaw, err := maxBodyCH.serialize()
+	if err != nil || len(exactRaw) != 5+16384 {
+		t.Fatalf("expected exact 16384 record boundary to succeed, len=%d err=%v", len(exactRaw), err)
+	}
+	maxBodyCH.extensions[0].data = make([]byte, padNeeded+1)
+	if _, err := maxBodyCH.serialize(); err == nil {
+		t.Fatal("expected 16385 record length to fail serializeWithECHOffset")
+	}
+}
+
+func TestClassifyServerHelloFragmentedLargeAndAlert(t *testing.T) {
+	var rnd [32]byte
+	_, _ = rand.Read(rnd[:])
+
+	// >4KB TLS 1.3 ServerHello fragmented across 3 TLS 0x16 records.
+	hs := makeRawServerHello(rnd, true, 5000)
+	r1 := wrapTLSRecord(0x16, hs[:17])
+	r2 := wrapTLSRecord(0x16, hs[17:2600])
+	r3 := wrapTLSRecord(0x16, hs[2600:])
+
+	if got := ClassifyServerHello(r1); got != SHIncomplete {
+		t.Fatalf("after 1st fragment want SHIncomplete, got %d", got)
+	}
+	part := append(append([]byte{}, r1...), r2...)
+	if got := ClassifyServerHello(part); got != SHIncomplete {
+		t.Fatalf("after 2nd fragment want SHIncomplete, got %d", got)
+	}
+	full := append(part, r3...)
+	if got := ClassifyServerHello(full); got != SHTLS13 {
+		t.Fatalf("after 3rd fragment want SHTLS13, got %d", got)
+	}
+
+	// TLS Alert record must classify as SHAlert and NOT poison nonTLS13 cache.
+	alertRec := wrapTLSRecord(0x15, []byte{0x02, 40})
+	if got := ClassifyServerHello(alertRec); got != SHAlert {
+		t.Fatalf("alert record want SHAlert, got %d", got)
+	}
+	if !stringsContainsOnlyAlertCheck(t, alertRec) {
+		t.Fatal("expected IsTLS13ServerHello false on alert")
+	}
+}
+
+func stringsContainsOnlyAlertCheck(t *testing.T, alertRec []byte) bool {
+	t.Helper()
+	return !IsTLS13ServerHello(alertRec) && !IsTLS13HelloRetryRequest(alertRec)
+}
+
+func TestHandleOrPassThroughTimeoutSkewAndReplayFull(t *testing.T) {
+	priv, _ := ecdh.X25519().GenerateKey(rand.Reader)
+	secret := "timeout-skew-secret-01"
+	coverSNI := "Cover.Example.COM."
+	h := NewSpliceHandler(
+		&Config{EnableEchSplice: true, SpliceSecret: secret, SpliceMaxTimeDiff: 5000},
+		&goreality.Config{PrivateKey: priv, ServerNames: map[string]bool{"cover.example.com": true}},
+		func(ctx context.Context, dest xraynet.Destination) (io.ReadWriteCloser, error) {
+			return nil, io.EOF
+		},
+	)
+
+	// 1. Case-insensitive SNI match check via UnmaskECHClientHello.
+	ch := buildTestClientHello("www.google.com", true)
+	masked, err := MaskECHClientHello(ch, priv.PublicKey(), secret, coverSNI, SpliceTarget{AddrType: echAtypDomain, Domain: "www.google.com", Port: 443}, time.Now())
+	if err != nil {
+		t.Fatalf("MaskECHClientHello: %v", err)
+	}
+	if _, _, err := UnmaskECHClientHello(masked, priv, secret, h.serverNames, time.Now(), 60*time.Second, nil); err != nil {
+		t.Fatalf("expected case-insensitive serverNames match, got %v", err)
+	}
+
+	// 2. Authenticated client out-of-skew must abort with 0 bytes (handled=true, err=nil), NOT passThrough to cover site.
+	skewedCH, err := MaskECHClientHello(ch, priv.PublicKey(), secret, "cover.example.com", SpliceTarget{AddrType: echAtypDomain, Domain: "www.google.com", Port: 443}, time.Now().Add(-5*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cSkew, sSkew := stdnet.Pipe()
+	go func() {
+		_, _ = writeAll(cSkew, skewedCH)
+		buf := make([]byte, 16)
+		_, _ = cSkew.Read(buf)
+		_ = cSkew.Close()
+	}()
+	outConn, handled, herr := h.HandleOrPassThrough(sSkew)
+	if herr != nil || !handled || outConn != nil {
+		t.Fatalf("expected authenticated timestamp skew to abort 0B (handled=true, err=nil), got outConn=%v handled=%v err=%v", outConn != nil, handled, herr)
+	}
+
+	// 3. Idle connection timing out after probeClientHelloTimeout must passThrough as PrefixConn (NOT close!).
+	cIdle, sIdle := stdnet.Pipe()
+	defer cIdle.Close()
+	go func() {
+		_, _ = cIdle.Write([]byte{0x16, 0x03, 0x01, 0x00, 0x20, 0x01})
+	}()
+	start := time.Now()
+	outIdle, handledIdle, errIdle := h.HandleOrPassThrough(sIdle)
+	if errIdle != nil || handledIdle || outIdle == nil {
+		t.Fatalf("expected idle/truncated probe to passThrough on timeout, got handled=%v err=%v out=%v (elapsed=%v)", handledIdle, errIdle, outIdle != nil, time.Since(start))
+	}
+	peeked := make([]byte, 6)
+	if _, rErr := io.ReadFull(outIdle, peeked); rErr != nil {
+		t.Fatalf("PrefixConn read failed: %v", rErr)
+	}
+	if !bytes.Equal(peeked, []byte{0x16, 0x03, 0x01, 0x00, 0x20, 0x01}) {
+		t.Fatalf("unexpected PrefixConn bytes: %x", peeked)
+	}
+	_ = outIdle.Close()
+}
+
+type fakeCWConn struct {
+	stdnet.Conn
+	cwCalled bool
+}
+
+func (f *fakeCWConn) CloseWrite() error {
+	f.cwCalled = true
+	return nil
+}
+
+func TestPrefixConnCloseWriteAndGateClose(t *testing.T) {
+	c1, c2 := stdnet.Pipe()
+	defer c2.Close()
+	inner := &fakeCWConn{Conn: c1}
+	statWrapped := &stat.CounterConnection{Connection: inner}
+	pc := newPrefixConn(statWrapped, []byte{1, 2, 3}).(*PrefixConn)
+	if err := pc.CloseWrite(); err != nil {
+		t.Fatalf("PrefixConn.CloseWrite: %v", err)
+	}
+	if !inner.cwCalled {
+		t.Fatal("expected PrefixConn.CloseWrite to unwrap CounterConnection and call inner CloseWrite()")
+	}
+
+	// spliceGateWriter.Close before confirmation cancels context and closes clientConn.
+	g1, g2 := stdnet.Pipe()
+	defer g2.Close()
+	var canceled atomicSliceCancel
+	inbound := &session.Inbound{CanSpliceCopy: 2}
+	dest := xraynet.TCPDestination(xraynet.DomainAddress("example.com"), 443)
+	gate := newSpliceGateWriter(g1, inbound, dest, func() { canceled.set() })
+	_ = gate.Close()
+	if !canceled.get() {
+		t.Fatal("expected unconfirmed spliceGateWriter.Close() to cancel context")
+	}
+	buf := make([]byte, 1)
+	if _, err := g2.Read(buf); err == nil {
+		t.Fatal("expected g1 to be closed on unconfirmed gate.Close()")
+	}
+}
+
+type atomicSliceCancel struct {
+	mu sync.Mutex
+	v  bool
+}
+
+func (a *atomicSliceCancel) set() {
+	a.mu.Lock()
+	a.v = true
+	a.mu.Unlock()
+}
+
+func (a *atomicSliceCancel) get() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.v
 }

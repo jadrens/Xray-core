@@ -159,6 +159,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 	rec := h.server
 	clientReader := link.Reader
 	disableXTLS := false
+	firstWriteTimedOut := false
 	isEligibleECH := h.echSplice != nil &&
 		h.reverse == nil &&
 		h.encryption == nil &&
@@ -168,7 +169,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 	if isEligibleECH {
 		earlyUser := rec.User
 		earlyPolicy := h.policyManager.ForLevel(earlyUser.Level)
-		handled, replayReader, dXTLS, sErr := h.tryProcessECHSplice(ctx, link, dialer, rec, ob, earlyPolicy)
+		handled, replayReader, dXTLS, timedOut, sErr := h.tryProcessECHSplice(ctx, link, dialer, rec, ob, earlyPolicy)
 		if handled {
 			return sErr
 		}
@@ -176,6 +177,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 			clientReader = replayReader
 		}
 		disableXTLS = dXTLS
+		firstWriteTimedOut = timedOut
 	}
 
 	var conn stat.Connection
@@ -350,7 +352,13 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 		}
 		timeoutReader, ok := clientReader.(buf.TimeoutReader)
 		if ok {
-			multiBuffer, err1 := timeoutReader.ReadMultiBufferTimeout(time.Millisecond * 500)
+			var multiBuffer buf.MultiBuffer
+			var err1 error
+			if firstWriteTimedOut && clientReader == link.Reader {
+				err1 = buf.ErrReadTimeout
+			} else {
+				multiBuffer, err1 = timeoutReader.ReadMultiBufferTimeout(time.Millisecond * 500)
+			}
 			if err1 == nil {
 				if err := serverWriter.WriteMultiBuffer(multiBuffer); err != nil {
 					return err // ...

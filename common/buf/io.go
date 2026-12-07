@@ -8,6 +8,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/features/stats"
 	"github.com/xtls/xray-core/transport/internet/stat"
@@ -75,6 +76,10 @@ func (r *TimeoutWrapperReader) ReadMultiBufferTimeout(duration time.Duration) (M
 	case <-timeout:
 		return nil, ErrReadTimeout
 	}
+}
+
+func (r *TimeoutWrapperReader) Interrupt() {
+	common.Interrupt(r.Reader)
 }
 
 // Writer extends io.Writer with MultiBuffer.

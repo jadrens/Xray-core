@@ -28,6 +28,7 @@ import (
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/task"
 	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/transport/internet/stat"
 )
 
 const (
@@ -50,17 +51,23 @@ const (
 	extSupportedVersions = 0x002b
 	extECH               = 0xfe0d
 
-	defaultSpliceSkew   = 30 * time.Second
+	defaultSpliceSkew   = 60 * time.Second
 	minSpliceSkew       = 5 * time.Second
 	maxProbeClientHello = 16384
-	maxProbeServerHello = 4096
+	maxProbeServerHello = 16384 + 5
 	nonTLS13CacheTTL    = 10 * time.Minute
 	maxNonTLS13Entries  = 4096
-	numReplayShards     = 16
-	maxReplayPerShard   = 4096
+	numReplayShards     = 64
+	maxReplayPerShard   = 8192
 
-	probeClientHelloTimeout = 5 * time.Second
+	probeClientHelloTimeout = 2 * time.Second
 	probeServerHelloTimeout = 6 * time.Second
+)
+
+var (
+	errECHTimestampSkew   = errors.New("ECH timestamp out of window")
+	errECHReplayCacheFull = errors.New("ECH replay cache shard full")
+	errECHReplayDetected  = errors.New("replayed ECH ephemeral key")
 )
 
 // RFC 8446 Section 4.1.3 HelloRetryRequest sentinel random.
@@ -336,13 +343,21 @@ func newShardedReplayCache(now time.Time) *shardedReplayCache {
 	return c
 }
 
-// seenOrInsert returns true if eph was already seen OR if the shard is full (fail-closed).
-func (c *shardedReplayCache) seenOrInsert(eph [32]byte, now time.Time, skew time.Duration) bool {
+type replayResult uint8
+
+const (
+	replayOK replayResult = iota
+	replayDuplicate
+	replayFull
+)
+
+// seenOrInsert returns replayDuplicate if eph was already seen, or replayFull if the shard is full.
+func (c *shardedReplayCache) seenOrInsert(eph [32]byte, now time.Time, skew time.Duration) replayResult {
 	s := &c.shards[eph[0]&(numReplayShards-1)]
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	rotateWindow := 2 * skew
+	rotateWindow := skew
 	if rotateWindow < 10*time.Second {
 		rotateWindow = 10 * time.Second
 	}
@@ -353,10 +368,10 @@ func (c *shardedReplayCache) seenOrInsert(eph [32]byte, now time.Time, skew time
 	}
 
 	if exp, ok := s.curr[eph]; ok && now.Before(exp) {
-		return true
+		return replayDuplicate
 	}
 	if exp, ok := s.prev[eph]; ok && now.Before(exp) {
-		return true
+		return replayDuplicate
 	}
 	if len(s.curr) >= maxReplayPerShard {
 		// Evict expired entries from curr before failing closed.
@@ -366,11 +381,11 @@ func (c *shardedReplayCache) seenOrInsert(eph [32]byte, now time.Time, skew time
 			}
 		}
 		if len(s.curr) >= maxReplayPerShard {
-			return true
+			return replayFull
 		}
 	}
-	s.curr[eph] = now.Add(rotateWindow)
-	return false
+	s.curr[eph] = now.Add(2 * rotateWindow)
+	return replayOK
 }
 
 type tlsExtension struct {
@@ -436,7 +451,7 @@ func parseClientHello(record []byte) (*parsedClientHello, error) {
 	if pos+sidLen > len(body) {
 		return nil, errors.New("truncated session ID")
 	}
-	ch.sessionID = append([]byte(nil), body[pos:pos+sidLen]...)
+	ch.sessionID = body[pos : pos+sidLen]
 	pos += sidLen
 
 	if pos+2 > len(body) {
@@ -447,7 +462,7 @@ func parseClientHello(record []byte) (*parsedClientHello, error) {
 	if csLen < 2 || csLen%2 != 0 || pos+csLen > len(body) {
 		return nil, errors.New("invalid cipher suites")
 	}
-	ch.cipherSuites = append([]byte(nil), body[pos:pos+csLen]...)
+	ch.cipherSuites = body[pos : pos+csLen]
 	pos += csLen
 
 	if pos >= len(body) {
@@ -458,7 +473,7 @@ func parseClientHello(record []byte) (*parsedClientHello, error) {
 	if compLen < 1 || pos+compLen > len(body) {
 		return nil, errors.New("invalid compression methods")
 	}
-	ch.compression = append([]byte(nil), body[pos:pos+compLen]...)
+	ch.compression = body[pos : pos+compLen]
 	pos += compLen
 
 	if pos == len(body) {
@@ -487,7 +502,7 @@ func parseClientHello(record []byte) (*parsedClientHello, error) {
 			return nil, errors.New("truncated extension data")
 		}
 		dataOffset := bodyBaseOffset + pos
-		data := append([]byte(nil), body[pos:pos+extLen]...)
+		data := body[pos : pos+extLen]
 		pos += extLen
 
 		idx := len(ch.extensions)
@@ -505,10 +520,11 @@ func parseClientHello(record []byte) (*parsedClientHello, error) {
 			}
 			ch.sni = sni
 		case extECH:
-			if ch.echExtIdx == -1 {
-				ch.echExtIdx = idx
-				ch.echExtDataOffset = dataOffset
+			if ch.echExtIdx != -1 {
+				return nil, errors.New("duplicate ECH extension")
 			}
+			ch.echExtIdx = idx
+			ch.echExtDataOffset = dataOffset
 		case extSupportedVersions:
 			if parseSupportedVersionsTLS13(data) {
 				ch.offersTLS13 = true
@@ -528,10 +544,10 @@ func (ch *parsedClientHello) serializeWithECHOffset() ([]byte, int, error) {
 		extLen += 4 + len(ext.data)
 	}
 	bodyLen := 2 + 32 + 1 + len(ch.sessionID) + 2 + len(ch.cipherSuites) + 1 + len(ch.compression) + 2 + extLen
-	if bodyLen > 16384 {
+	recLen := 4 + bodyLen
+	if recLen > 16384 {
 		return nil, -1, errors.New("ClientHello too large for single TLS record")
 	}
-	recLen := 4 + bodyLen
 	out := make([]byte, 5+recLen)
 	out[0] = 0x16
 	out[1] = ch.recordVer[0]
@@ -590,11 +606,12 @@ func parseSNIExtension(data []byte) (string, error) {
 		return "", errors.New("short SNI extension")
 	}
 	listLen := int(binary.BigEndian.Uint16(data[0:2]))
-	if 2+listLen != len(data) {
+	if listLen == 0 || 2+listLen != len(data) {
 		return "", errors.New("SNI list length mismatch")
 	}
 	pos := 2
 	var host string
+	var hasHostName bool
 	for pos < len(data) {
 		if pos+3 > len(data) {
 			return "", errors.New("truncated SNI entry")
@@ -606,9 +623,16 @@ func parseSNIExtension(data []byte) (string, error) {
 			return "", errors.New("truncated SNI hostname")
 		}
 		if nameType == 0 {
+			if hasHostName || nameLen == 0 {
+				return "", errors.New("invalid or duplicate SNI hostname")
+			}
+			hasHostName = true
 			host = string(data[pos : pos+nameLen])
 		}
 		pos += nameLen
+	}
+	if !hasHostName || host == "" {
+		return "", errors.New("missing SNI hostname")
 	}
 	return host, nil
 }
@@ -647,10 +671,27 @@ var (
 )
 
 func isForbiddenTargetIP(addr netip.Addr) bool {
-	if !addr.IsValid() || addr.IsUnspecified() || addr.IsMulticast() {
+	if !addr.IsValid() || addr.Is4In6() || addr.Zone() != "" {
+		return true
+	}
+	addr = addr.Unmap().WithZone("")
+	if addr.IsUnspecified() || addr.IsMulticast() {
 		return true
 	}
 	return prefixFakeIPv4.Contains(addr) || prefixFakeIPv6.Contains(addr) || prefixXrayFake6.Contains(addr)
+}
+
+func validateCoverSNI(coverSNI string) error {
+	if len(coverSNI) == 0 || len(coverSNI) > 255 {
+		return errors.New("invalid cover SNI length")
+	}
+	if strings.ContainsAny(coverSNI, "\r\n\t /\\[]%") {
+		return errors.New("invalid characters in cover SNI")
+	}
+	if _, err := netip.ParseAddr(coverSNI); err == nil {
+		return errors.New("cover SNI must not be an IP literal")
+	}
+	return nil
 }
 
 func validateTargetHost(target SpliceTarget) error {
@@ -659,19 +700,23 @@ func validateTargetHost(target SpliceTarget) error {
 	}
 	switch target.AddrType {
 	case echAtypIPv4:
-		if !target.IP.Is4() || isForbiddenTargetIP(target.IP) {
+		if !target.IP.Is4() || target.IP.Is4In6() || target.IP.Zone() != "" || isForbiddenTargetIP(target.IP) {
 			return fmt.Errorf("disallowed ECH-Splice target IP %v", target.IP)
 		}
 	case echAtypIPv6:
-		if !target.IP.Is6() || isForbiddenTargetIP(target.IP) {
+		if !target.IP.Is6() || target.IP.Is4In6() || target.IP.Zone() != "" || isForbiddenTargetIP(target.IP) {
 			return fmt.Errorf("disallowed ECH-Splice target IP %v", target.IP)
 		}
 	case echAtypDomain:
 		if len(target.Domain) == 0 || len(target.Domain) > 255 {
 			return errors.New("invalid ECH-Splice domain length")
 		}
-		if strings.ContainsAny(target.Domain, "\r\n\t /\\") {
+		if strings.ContainsAny(target.Domain, "\r\n\t /\\[]%") {
 			return errors.New("invalid characters in ECH-Splice domain")
+		}
+		norm := strings.ToLower(strings.TrimSuffix(target.Domain, "."))
+		if norm == "v1.mux.cool" || norm == "v1.rvs.cool" {
+			return fmt.Errorf("disallowed internal ECH-Splice domain %q", target.Domain)
 		}
 		if addr, err := netip.ParseAddr(target.Domain); err == nil && isForbiddenTargetIP(addr) {
 			return fmt.Errorf("disallowed ECH-Splice target IP string %q", target.Domain)
@@ -721,8 +766,11 @@ func computeRFC9849CTLen(rawPTLen int) int {
 // MaskECHClientHello rewrites a TLS 1.3 ClientHello with a Wire v2 RFC-9849 ECH-Splice payload
 // and an outer cover SNI, binding the full outer ClientHello (with zeroed ECH payload) as AAD.
 func MaskECHClientHello(orig []byte, serverPub *ecdh.PublicKey, secret, coverSNI string, target SpliceTarget, now time.Time) ([]byte, error) {
-	if serverPub == nil || secret == "" || coverSNI == "" {
+	if serverPub == nil || secret == "" {
 		return nil, errors.New("invalid ECH-Splice mask parameters")
+	}
+	if err := validateCoverSNI(coverSNI); err != nil {
+		return nil, err
 	}
 	if err := validateTargetHost(target); err != nil {
 		return nil, err
@@ -881,7 +929,16 @@ func UnmaskECHClientHello(
 	}
 	salt := deriveECHSalt(secret)
 	serverPubBytes := serverPriv.PublicKey().Bytes()
-	return unmaskECHClientHelloWithKeys(raw, serverPriv, serverPubBytes, salt[:], allowedSNIs, now, maxSkew, replaySeen)
+	var checker func([32]byte) replayResult
+	if replaySeen != nil {
+		checker = func(eph [32]byte) replayResult {
+			if replaySeen(eph) {
+				return replayDuplicate
+			}
+			return replayOK
+		}
+	}
+	return unmaskECHClientHelloWithKeys(raw, serverPriv, serverPubBytes, salt[:], allowedSNIs, now, maxSkew, checker)
 }
 
 func unmaskECHClientHelloWithKeys(
@@ -892,7 +949,7 @@ func unmaskECHClientHelloWithKeys(
 	allowedSNIs map[string]bool,
 	now time.Time,
 	maxSkew time.Duration,
-	replaySeen func([32]byte) bool,
+	replayCheck func([32]byte) replayResult,
 ) ([]byte, SpliceTarget, error) {
 	ch, err := parseClientHello(raw)
 	if err != nil {
@@ -904,7 +961,8 @@ func unmaskECHClientHelloWithKeys(
 	if ch.sniExtIdx < 0 || ch.echExtIdx < 0 || ch.echExtDataOffset < 0 {
 		return nil, SpliceTarget{}, errors.New("missing SNI or ECH extension")
 	}
-	if len(allowedSNIs) > 0 && !allowedSNIs[ch.sni] {
+	normSNI := strings.ToLower(strings.TrimSuffix(ch.sni, "."))
+	if len(allowedSNIs) > 0 && !allowedSNIs[normSNI] {
 		return nil, SpliceTarget{}, fmt.Errorf("outer SNI %q not allowed by REALITY serverNames", ch.sni)
 	}
 
@@ -954,15 +1012,16 @@ func unmaskECHClientHelloWithKeys(
 	}
 	tsMs := int64(binary.BigEndian.Uint64(pt[1:9]))
 	ts := time.UnixMilli(tsMs)
-	diff := now.Sub(ts)
-	if diff < 0 {
-		diff = -diff
+	if maxSkew > 0 && now.Sub(ts).Abs() > maxSkew {
+		return nil, SpliceTarget{}, errECHTimestampSkew
 	}
-	if maxSkew > 0 && diff > maxSkew {
-		return nil, SpliceTarget{}, errors.New("ECH timestamp out of window")
-	}
-	if replaySeen != nil && replaySeen(ephPubBytes) {
-		return nil, SpliceTarget{}, errors.New("replayed ECH ephemeral key")
+	if replayCheck != nil {
+		switch replayCheck(ephPubBytes) {
+		case replayDuplicate:
+			return nil, SpliceTarget{}, errECHReplayDetected
+		case replayFull:
+			return nil, SpliceTarget{}, errECHReplayCacheFull
+		}
 	}
 
 	pos := 9
@@ -1092,6 +1151,7 @@ const (
 	SHTLS13
 	SHHRR
 	SHNonTLS13
+	SHAlert
 )
 
 const (
@@ -1099,40 +1159,11 @@ const (
 	shTLS13      = SHTLS13
 	shHRR        = SHHRR
 	shNonTLS13   = SHNonTLS13
+	shAlert      = SHAlert
 )
 
-// ClassifyServerHello distinguishes TLS 1.3 ServerHello, RFC 8446 HelloRetryRequest,
-// non-TLS1.3/Alert responses, and incomplete fragmented records.
-func ClassifyServerHello(data []byte) ServerHelloKind {
-	if len(data) == 0 {
-		return SHIncomplete
-	}
-	if data[0] != 0x16 {
-		return SHNonTLS13
-	}
-	if len(data) < 5 {
-		return SHIncomplete
-	}
-	if data[1] != 0x03 || data[2] < 0x01 || data[2] > 0x04 {
-		return SHNonTLS13
-	}
-	recLen := int(binary.BigEndian.Uint16(data[3:5]))
-	if recLen < 4 || recLen > 16384 {
-		return SHNonTLS13
-	}
-	if len(data) < 5+recLen {
-		return SHIncomplete
-	}
-	hs := data[5 : 5+recLen]
-	if hs[0] != 0x02 {
-		return SHNonTLS13
-	}
-	hsLen := int(hs[1])<<16 | int(hs[2])<<8 | int(hs[3])
-	if hsLen < 38 || 4+hsLen > len(hs) {
-		return SHNonTLS13
-	}
-	sh := hs[4 : 4+hsLen]
-	if sh[0] != 0x03 || sh[1] != 0x03 {
+func classifyServerHelloBody(sh []byte) ServerHelloKind {
+	if len(sh) < 38 || sh[0] != 0x03 || sh[1] != 0x03 {
 		return SHNonTLS13
 	}
 	// RFC 8446 Section 4.1.3: HelloRetryRequest uses the same HandshakeType and
@@ -1176,6 +1207,79 @@ func ClassifyServerHello(data []byte) ServerHelloKind {
 		pos += l
 	}
 	return SHNonTLS13
+}
+
+// ClassifyServerHello distinguishes TLS 1.3 ServerHello, RFC 8446 HelloRetryRequest,
+// TLS Alerts, non-TLS1.3 responses, and incomplete fragmented records.
+func ClassifyServerHello(data []byte) ServerHelloKind {
+	if len(data) == 0 {
+		return SHIncomplete
+	}
+	if data[0] == 0x15 {
+		return SHAlert
+	}
+	if data[0] != 0x16 {
+		return SHNonTLS13
+	}
+
+	var hsBuf []byte
+	pos := 0
+	for pos < len(data) {
+		if data[pos] == 0x15 {
+			return SHAlert
+		}
+		if data[pos] != 0x16 {
+			return SHNonTLS13
+		}
+		if pos+5 > len(data) {
+			return SHIncomplete
+		}
+		if data[pos+1] != 0x03 || data[pos+2] < 0x01 || data[pos+2] > 0x04 {
+			return SHNonTLS13
+		}
+		recLen := int(binary.BigEndian.Uint16(data[pos+3 : pos+5]))
+		if recLen == 0 || recLen > 16384 {
+			return SHNonTLS13
+		}
+		if pos+5+recLen > len(data) {
+			return SHIncomplete
+		}
+		rec := data[pos+5 : pos+5+recLen]
+		pos += 5 + recLen
+
+		if hsBuf == nil {
+			if len(rec) >= 4 {
+				if rec[0] != 0x02 {
+					return SHNonTLS13
+				}
+				hsLen := int(rec[1])<<16 | int(rec[2])<<8 | int(rec[3])
+				if hsLen < 38 || 4+hsLen > 16384 {
+					return SHNonTLS13
+				}
+				if len(rec) >= 4+hsLen {
+					return classifyServerHelloBody(rec[4 : 4+hsLen])
+				}
+			}
+			hsBuf = make([]byte, 0, len(rec)+256)
+		}
+		if len(hsBuf)+len(rec) > 16384 {
+			return SHNonTLS13
+		}
+		hsBuf = append(hsBuf, rec...)
+		if hsBuf[0] != 0x02 {
+			return SHNonTLS13
+		}
+		if len(hsBuf) >= 4 {
+			hsLen := int(hsBuf[1])<<16 | int(hsBuf[2])<<8 | int(hsBuf[3])
+			if hsLen < 38 || 4+hsLen > 16384 {
+				return SHNonTLS13
+			}
+			if len(hsBuf) >= 4+hsLen {
+				return classifyServerHelloBody(hsBuf[4 : 4+hsLen])
+			}
+		}
+	}
+	return SHIncomplete
 }
 
 func classifyServerHello(data []byte) ServerHelloKind {
@@ -1305,7 +1409,7 @@ func buildSpliceHandler(cfg *Config, realityCfg *goreality.Config, dialFn Splice
 	names := make(map[string]bool, len(realityCfg.ServerNames))
 	for k, v := range realityCfg.ServerNames {
 		if v {
-			names[k] = true
+			names[strings.ToLower(strings.TrimSuffix(k, "."))] = true
 		}
 	}
 	var serverPub [32]byte
@@ -1332,7 +1436,7 @@ func NewSpliceHandlerWithDispatcher(cfg *Config, realityCfg *goreality.Config, d
 	return buildSpliceHandler(cfg, realityCfg, nil, dispatchFn)
 }
 
-func (h *SpliceHandler) seenReplay(eph [32]byte, now time.Time) bool {
+func (h *SpliceHandler) seenReplay(eph [32]byte, now time.Time) replayResult {
 	return h.replay.seenOrInsert(eph, now, h.maxSkew)
 }
 
@@ -1349,17 +1453,21 @@ func readInitialClientHello(conn net.Conn) ([]byte, error) {
 			if bufData[0] != 0x16 {
 				return bufData, nil
 			}
+			if len(bufData) >= 3 && (bufData[1] != 0x03 || bufData[2] < 0x01 || bufData[2] > 0x04) {
+				return bufData, nil
+			}
 		}
 		if err != nil {
-			if len(bufData) > 0 && !errors.Is(err, io.EOF) {
-				return bufData, err
+			var ne stdnet.Error
+			if errors.As(err, &ne) && ne.Timeout() {
+				return bufData, nil
 			}
 			return bufData, err
 		}
 	}
 
 	recLen := int(binary.BigEndian.Uint16(bufData[3:5]))
-	if recLen < 4 || 5+recLen > maxProbeClientHello {
+	if recLen < 4 || recLen > maxProbeClientHello {
 		return bufData, nil
 	}
 	targetTotal := 5 + recLen
@@ -1377,8 +1485,9 @@ func readInitialClientHello(conn net.Conn) ([]byte, error) {
 			}
 		}
 		if err != nil {
-			if !errors.Is(err, io.EOF) {
-				return bufData, err
+			var ne stdnet.Error
+			if errors.As(err, &ne) && ne.Timeout() {
+				return bufData, nil
 			}
 			return bufData, err
 		}
@@ -1422,11 +1531,16 @@ func (h *SpliceHandler) HandleOrPassThrough(conn net.Conn) (net.Conn, bool, erro
 		h.serverNames,
 		now,
 		h.maxSkew,
-		func(eph [32]byte) bool {
+		func(eph [32]byte) replayResult {
 			return h.seenReplay(eph, now)
 		},
 	)
 	if unmaskErr != nil {
+		if errors.Is(unmaskErr, errECHTimestampSkew) || errors.Is(unmaskErr, errECHReplayCacheFull) {
+			xrayerrors.LogWarning(context.Background(), "REALITY ECH-Splice: authenticated client rejected (", unmaskErr, "), closing for client REALITY fallback")
+			_ = conn.Close()
+			return nil, true, nil
+		}
 		return passThrough()
 	}
 
@@ -1448,7 +1562,9 @@ func (h *SpliceHandler) serveSpliced(clientConn net.Conn, origCH []byte, dest ne
 }
 
 func (h *SpliceHandler) serveSplicedViaDispatcher(clientConn net.Conn, origCH []byte, dest net.Destination) {
+	var madeLink atomic.Bool
 	dispatchErr := h.dispatchFn(dest, clientConn, func(statConn net.Conn, cancel context.CancelFunc) (*session.Inbound, *transport.Link, func()) {
+		madeLink.Store(true)
 		inbound := &session.Inbound{
 			Name:          "reality-ech-splice",
 			Conn:          statConn,
@@ -1470,6 +1586,9 @@ func (h *SpliceHandler) serveSplicedViaDispatcher(clientConn net.Conn, origCH []
 		return inbound, link, cleanup
 	})
 	if dispatchErr != nil {
+		if !madeLink.Load() {
+			_ = clientConn.Close()
+		}
 		xrayerrors.LogInfo(context.Background(), "REALITY ECH-Splice: dispatch ", dest, " failed: ", dispatchErr)
 	}
 }
@@ -1520,6 +1639,9 @@ func (h *SpliceHandler) serveSplicedDirect(clientConn net.Conn, origCH []byte, d
 	case shHRR:
 		xrayerrors.LogInfo(context.Background(), "REALITY ECH-Splice: target ", dest, " sent HelloRetryRequest, aborting splice without poisoning TLS 1.3 cache")
 		return
+	case shAlert:
+		xrayerrors.LogInfo(context.Background(), "REALITY ECH-Splice: target ", dest, " sent TLS Alert, aborting splice without poisoning TLS 1.3 cache")
+		return
 	case shNonTLS13:
 		MarkNonTLS13Target(dest)
 		xrayerrors.LogInfo(context.Background(), "REALITY ECH-Splice: target ", dest, " is not TLS 1.3, aborting splice for REALITY fallback (enableXTLS=false)")
@@ -1549,9 +1671,38 @@ func (h *SpliceHandler) serveSplicedDirect(clientConn net.Conn, origCH []byte, d
 	_ = task.Run(context.Background(), t1, t2)
 }
 
+func closeWriteViaUnwrap(c any) (error, bool) {
+	cur := c
+	for i := 0; i < 16 && cur != nil; i++ {
+		if cw, ok := cur.(interface{ CloseWrite() error }); ok {
+			return cw.CloseWrite(), true
+		}
+		var next any
+		if sc, ok := cur.(stat.Connection); ok {
+			if u := stat.TryUnwrapStatsConn(sc); u != nil && any(u) != cur {
+				next = u
+			}
+		}
+		if next == nil {
+			switch w := cur.(type) {
+			case interface{ Raw() stdnet.Conn }:
+				next = w.Raw()
+			case interface{ RawConn() net.Conn }:
+				next = w.RawConn()
+			case interface{ Upstream() stdnet.Conn }:
+				next = w.Upstream()
+			}
+		}
+		if next == nil || next == cur {
+			break
+		}
+		cur = next
+	}
+	return nil, false
+}
+
 func closeWriteOrClose(c io.ReadWriteCloser) {
-	if cw, ok := c.(interface{ CloseWrite() error }); ok {
-		_ = cw.CloseWrite()
+	if _, ok := closeWriteViaUnwrap(c); ok {
 		return
 	}
 	_ = c.Close()
@@ -1578,6 +1729,27 @@ func (r *splicePrefixReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 		return mb, nil
 	}
 	return r.reader.ReadMultiBuffer()
+}
+
+func (r *splicePrefixReader) ReadMultiBufferTimeout(timeout time.Duration) (buf.MultiBuffer, error) {
+	if len(r.prefix) > 0 {
+		return r.ReadMultiBuffer()
+	}
+	if tr, ok := r.reader.(buf.TimeoutReader); ok {
+		return tr.ReadMultiBufferTimeout(timeout)
+	}
+	if r.conn != nil && timeout > 0 {
+		_ = r.conn.SetReadDeadline(time.Now().Add(timeout))
+		defer func() { _ = r.conn.SetReadDeadline(time.Time{}) }()
+	}
+	mb, err := r.reader.ReadMultiBuffer()
+	if err != nil {
+		var ne stdnet.Error
+		if errors.As(err, &ne) && ne.Timeout() {
+			return nil, buf.ErrReadTimeout
+		}
+	}
+	return mb, err
 }
 
 func (r *splicePrefixReader) Interrupt() {
@@ -1673,6 +1845,12 @@ func (w *spliceGateWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 		w.cancel()
 		_ = w.clientConn.Close()
 		return io.ErrClosedPipe
+	case shAlert:
+		w.probeBuf = nil
+		xrayerrors.LogInfo(context.Background(), "REALITY ECH-Splice: target ", w.dest, " sent TLS Alert, aborting splice without poisoning TLS 1.3 cache")
+		w.cancel()
+		_ = w.clientConn.Close()
+		return io.ErrClosedPipe
 	case shNonTLS13:
 		w.probeBuf = nil
 		MarkNonTLS13Target(w.dest)
@@ -1693,6 +1871,11 @@ func (w *spliceGateWriter) Close() error {
 		w.stopTimer()
 	}
 	_ = common.Close(w.rawWriter)
+	if !w.confirmed.Load() {
+		w.cancel()
+		_ = w.clientConn.Close()
+		return nil
+	}
 	closeWriteOrClose(w.clientConn)
 	return nil
 }
@@ -1761,8 +1944,8 @@ func (c *PrefixConn) Read(p []byte) (int, error) {
 }
 
 func (c *PrefixConn) CloseWrite() error {
-	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
-		return cw.CloseWrite()
+	if err, ok := closeWriteViaUnwrap(c.Conn); ok {
+		return err
 	}
 	return c.Conn.Close()
 }
