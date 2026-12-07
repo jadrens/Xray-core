@@ -105,6 +105,7 @@ type TrafficState struct {
 	UserUUID               []byte
 	NumberOfPacketToFilter int
 	EnableXtls             bool
+	DisableXtls            bool
 	IsTLS12orAbove         bool
 	IsTLS                  bool
 	Cipher                 uint16
@@ -729,7 +730,7 @@ func XtlsFilterTls(buffer buf.MultiBuffer, trafficState *TrafficState, ctx conte
 				v, ok := Tls13CipherSuiteDic[trafficState.Cipher]
 				if !ok {
 					v = "Old cipher: " + strconv.FormatUint(uint64(trafficState.Cipher), 16)
-				} else if v != "TLS_AES_128_CCM_8_SHA256" {
+				} else if v != "TLS_AES_128_CCM_8_SHA256" && !trafficState.DisableXtls {
 					trafficState.EnableXtls = true
 				}
 				errors.LogDebug(ctx, "XtlsFilterTls found tls 1.3! ", b.Len(), " ", v)
@@ -788,6 +789,12 @@ func UnwrapRawConn(conn net.Conn) (net.Conn, stats.Counter, stats.Counter) {
 				conn = realityConn.NetConn()
 			} else if realityUConn, ok := conn.(*reality.UConn); ok {
 				conn = realityUConn.NetConn()
+			}
+		}
+
+		if pc, ok := conn.(*reality.PrefixConn); ok {
+			if raw := pc.RawConn(); raw != nil {
+				conn = raw
 			}
 		}
 

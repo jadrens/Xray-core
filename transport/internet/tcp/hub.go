@@ -21,6 +21,7 @@ type Listener struct {
 	listener      net.Listener
 	tlsConfig     *gotls.Config
 	realityConfig *goreality.Config
+	spliceHandler *reality.SpliceHandler
 	authConfig    internet.ConnectionAuthenticator
 	config        *Config
 	addConn       internet.ConnHandler
@@ -68,6 +69,7 @@ func ListenTCP(ctx context.Context, address net.Address, port net.Port, streamSe
 	}
 	if config := reality.ConfigFromStreamSettings(streamSettings); config != nil {
 		l.realityConfig = config.GetREALITYConfig()
+		l.spliceHandler = reality.NewSpliceHandler(config, l.realityConfig, reality.SpliceDialerFromContext(ctx))
 		go goreality.DetectPostHandshakeRecordsLens(l.realityConfig)
 	}
 
@@ -106,6 +108,15 @@ func (v *Listener) keepAccepting() {
 			if v.tlsConfig != nil {
 				conn = tls.Server(conn, v.tlsConfig)
 			} else if v.realityConfig != nil {
+				if v.spliceHandler != nil {
+					var handled bool
+					if conn, handled, err = v.spliceHandler.HandleOrPassThrough(conn); err != nil {
+						errors.LogInfo(context.Background(), err.Error())
+						return
+					} else if handled {
+						return
+					}
+				}
 				if conn, err = reality.Server(conn, v.realityConfig); err != nil {
 					errors.LogInfo(context.Background(), err.Error())
 					return

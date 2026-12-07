@@ -2,6 +2,7 @@ package inbound
 
 import (
 	"context"
+	"io"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -11,6 +12,7 @@ import (
 	c "github.com/xtls/xray-core/common/ctx"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/net/cnc"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal/done"
@@ -21,6 +23,7 @@ import (
 	hysteria_proxy "github.com/xtls/xray-core/proxy/hysteria"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/hysteria"
+	"github.com/xtls/xray-core/transport/internet/reality"
 	"github.com/xtls/xray-core/transport/internet/stat"
 	"github.com/xtls/xray-core/transport/internet/tcp"
 	"github.com/xtls/xray-core/transport/internet/udp"
@@ -131,8 +134,55 @@ func (w *tcpWorker) Proxy() proxy.Inbound {
 	return w.proxy
 }
 
+func (w *tcpWorker) spliceDial(dialCtx context.Context, dest net.Destination) (io.ReadWriteCloser, error) {
+	if err := dialCtx.Err(); err != nil {
+		return nil, err
+	}
+	sessCtx, sessCancel := context.WithCancel(w.ctx)
+	sessCtx = c.ContextWithID(sessCtx, session.NewID())
+	sessCtx = session.ContextWithOutbounds(sessCtx, []*session.Outbound{{}})
+	sessCtx = session.ContextWithInbound(sessCtx, &session.Inbound{
+		Gateway: net.TCPDestination(w.address, w.port),
+		Tag:     w.tag,
+		Name:    "reality-ech-splice",
+	})
+	sessCtx = session.ContextWithContent(sessCtx, new(session.Content))
+
+	link, err := w.dispatcher.Dispatch(sessCtx, dest)
+	if err != nil {
+		sessCancel()
+		return nil, err
+	}
+	cc := common.ChainedClosable{}
+	if cw, ok := link.Writer.(common.Closable); ok {
+		cc = append(cc, cw)
+	}
+	if cr, ok := link.Reader.(common.Closable); ok {
+		cc = append(cc, cr)
+	}
+	cc = append(cc, cancelCloser{cancel: sessCancel})
+	conn := cnc.NewConnection(
+		cnc.ConnectionInputMulti(link.Writer),
+		cnc.ConnectionOutputMulti(link.Reader),
+		cnc.ConnectionOnClose(cc),
+	)
+	return conn, nil
+}
+
+type cancelCloser struct {
+	cancel context.CancelFunc
+}
+
+func (c cancelCloser) Close() error {
+	c.cancel()
+	return nil
+}
+
 func (w *tcpWorker) Start() error {
 	ctx := context.Background()
+	if w.dispatcher != nil {
+		ctx = reality.ContextWithSpliceDialer(ctx, w.spliceDial)
+	}
 
 	if v, ok := w.proxy.(*hysteria_proxy.Server); ok {
 		ctx = hysteria.ContextWithValidator(ctx, v.HysteriaInboundValidator())

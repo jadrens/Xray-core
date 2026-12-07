@@ -31,6 +31,8 @@ message Config {
   repeated int64 spider_y = 27;
 
   string master_key_log = 31;
+  string splice_secret = 32;
+  uint64 splice_max_time_diff = 33;
 }
 
 message LimitFallback {

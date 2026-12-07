@@ -601,6 +601,12 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 	}
 
 	trafficState := proxy.NewTrafficState(userSentID)
+	if reality.IsNonTLS13Target(request.Destination()) {
+		trafficState.DisableXtls = true
+		trafficState.EnableXtls = false
+		trafficState.NumberOfPacketToFilter = 0
+		errors.LogInfo(ctx, "REALITY ECH-Splice fallback: disabling XTLS for non-TLS1.3 target ", request.Destination())
+	}
 	clientReader := encoding.DecodeBodyAddons(reader, request, requestAddons)
 	if requestAddons.Flow == vless.XRV {
 		clientReader = proxy.NewVisionReader(clientReader, trafficState, true, ctx, connection, input, rawInput, nil)

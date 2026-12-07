@@ -49,6 +49,9 @@ type REALITYConfig struct {
 	ShortId       string `json:"shortId"`
 	Mldsa65Verify string `json:"mldsa65Verify"`
 	SpiderX       string `json:"spiderX"`
+
+	SpliceSecret      string `json:"spliceSecret"`
+	SpliceMaxTimeDiff uint64 `json:"spliceMaxTimeDiff"`
 }
 
 func (c *REALITYConfig) Build() (proto.Message, error) {
@@ -150,6 +153,8 @@ func (c *REALITYConfig) Build() (proto.Message, error) {
 		config.Xver = c.Xver
 		config.ServerNames = c.ServerNames
 		config.MaxTimeDiff = c.MaxTimeDiff
+		config.SpliceSecret = c.SpliceSecret
+		config.SpliceMaxTimeDiff = c.SpliceMaxTimeDiff
 
 		if c.Mldsa65Seed != "" {
 			if c.Mldsa65Seed == c.PrivateKey {
