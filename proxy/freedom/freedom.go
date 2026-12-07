@@ -4,6 +4,9 @@ import (
 	"context"
 	"crypto/rand"
 	"io"
+	stdnet "net"
+	"net/netip"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -443,6 +446,58 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 			}
 		}
 
+		if (runtime.GOOS == "linux" || runtime.GOOS == "android") &&
+			destination.Network == net.Network_TCP &&
+			useSplice.Load() &&
+			h.config.Fragment == nil &&
+			inbound != nil &&
+			inbound.Name == "reality-ech-splice" &&
+			inbound.Conn != nil &&
+			proxy.IsRAWTransportWithoutSecurity(conn) {
+			if hb, ok := input.(interface{ HasBuffered() bool }); ok {
+				clientRaw, clientReadCounter, _ := proxy.UnwrapRawConn(inbound.Conn)
+				targetRaw, _, targetWriteCounter := proxy.UnwrapRawConn(conn)
+				if _, clientOK := clientRaw.(*stdnet.TCPConn); clientOK {
+					if targetTCP, targetOK := targetRaw.(*stdnet.TCPConn); targetOK {
+						for {
+							if inbound.ECHSpliceConfirmed.Load() && !hb.HasBuffered() {
+								errors.LogDebug(ctx, "freedom ECH-Splice uplink splice")
+								timer.SetTimeout(24 * time.Hour)
+								if inbound.Timer != nil {
+									inbound.Timer.SetTimeout(24 * time.Hour)
+								}
+								w, serr := targetTCP.ReadFrom(clientRaw)
+								if clientReadCounter != nil {
+									clientReadCounter.Add(w)
+								}
+								if targetWriteCounter != nil {
+									targetWriteCounter.Add(w)
+								}
+								if serr != nil && errors.Cause(serr) != io.EOF {
+									return errors.New("failed to process request").Base(serr)
+								}
+								_ = targetTCP.CloseWrite()
+								return nil
+							}
+							mb, rerr := input.ReadMultiBuffer()
+							if !mb.IsEmpty() {
+								timer.Update()
+								if werr := writer.WriteMultiBuffer(mb); werr != nil {
+									return errors.New("failed to process request").Base(werr)
+								}
+							}
+							if rerr != nil {
+								if errors.Cause(rerr) == io.EOF {
+									return nil
+								}
+								return errors.New("failed to process request").Base(rerr)
+							}
+						}
+					}
+				}
+			}
+		}
+
 		if err := buf.Copy(input, writer, buf.UpdateActivity(timer)); err != nil {
 			return errors.New("failed to process request").Base(err)
 		}
@@ -499,9 +554,11 @@ func NewPacketReader(conn net.Conn, h *Handler, defaultRule *FinalRule, UDPOverr
 		if UDPOverride.Address != nil || UDPOverride.Port != 0 {
 			isOverridden = true
 		}
+		udpConn, _ := c.PacketConn.(*stdnet.UDPConn)
 
 		return &PacketReader{
 			PacketConnWrapper: c,
+			udpConn:           udpConn,
 			Counter:           counter,
 			Handler:           h,
 			DefaultRule:       defaultRule,
@@ -515,27 +572,72 @@ func NewPacketReader(conn net.Conn, h *Handler, defaultRule *FinalRule, UDPOverr
 
 type PacketReader struct {
 	*net.PacketConnWrapper
+	udpConn *stdnet.UDPConn
 	stats.Counter
 	Handler           *Handler
 	DefaultRule       *FinalRule
 	IsOverridden      bool
 	InitUnchangedAddr net.Address
 	InitChangedAddr   net.Address
+
+	lastAllowedSet  bool
+	lastAllowedAddr netip.Addr
+	lastAllowedPort uint16
+	lastSourceAddr  net.Address
+}
+
+func netIPAddrToXrayAddr(addr netip.Addr) net.Address {
+	if addr.Is4() {
+		ip4 := addr.As4()
+		return net.IPAddress(ip4[:])
+	}
+	ip16 := addr.As16()
+	return net.IPAddress(ip16[:])
 }
 
 func (r *PacketReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 	b := buf.New()
 	b.Resize(0, buf.Size)
 	for {
-		n, d, err := r.PacketConnWrapper.ReadFrom(b.Bytes())
-		if err != nil {
-			b.Release()
-			return nil, err
-		}
-		udpAddr := d.(*net.UDPAddr)
-		sourceAddr := net.IPAddress(udpAddr.IP)
-		if rule := r.Handler.matchFinalRule(net.Network_UDP, sourceAddr, net.Port(udpAddr.Port), r.DefaultRule); rule != nil && rule.action == RuleAction_Block {
-			continue
+		var n int
+		var sourceAddr net.Address
+		var port net.Port
+		var err error
+		if r.udpConn != nil {
+			var ap netip.AddrPort
+			n, ap, err = r.udpConn.ReadFromUDPAddrPort(b.Bytes())
+			if err != nil {
+				b.Release()
+				return nil, err
+			}
+			addr := ap.Addr().Unmap()
+			pNum := ap.Port()
+			port = net.Port(pNum)
+			if r.lastAllowedSet && r.lastAllowedPort == pNum && r.lastAllowedAddr == addr {
+				sourceAddr = r.lastSourceAddr
+			} else {
+				sourceAddr = netIPAddrToXrayAddr(addr)
+				if rule := r.Handler.matchFinalRule(net.Network_UDP, sourceAddr, port, r.DefaultRule); rule != nil && rule.action == RuleAction_Block {
+					continue
+				}
+				r.lastAllowedSet = true
+				r.lastAllowedAddr = addr
+				r.lastAllowedPort = pNum
+				r.lastSourceAddr = sourceAddr
+			}
+		} else {
+			var d net.Addr
+			n, d, err = r.PacketConnWrapper.ReadFrom(b.Bytes())
+			if err != nil {
+				b.Release()
+				return nil, err
+			}
+			udpAddr := d.(*net.UDPAddr)
+			sourceAddr = net.IPAddress(udpAddr.IP)
+			port = net.Port(udpAddr.Port)
+			if rule := r.Handler.matchFinalRule(net.Network_UDP, sourceAddr, port, r.DefaultRule); rule != nil && rule.action == RuleAction_Block {
+				continue
+			}
 		}
 		b.Resize(0, int32(n))
 
@@ -547,7 +649,7 @@ func (r *PacketReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 			}
 			b.UDP = &net.Destination{
 				Address: sourceAddr,
-				Port:    net.Port(udpAddr.Port),
+				Port:    port,
 				Network: net.Network_UDP,
 			}
 		}
@@ -576,8 +678,10 @@ func NewPacketWriter(conn net.Conn, h *Handler, defaultRule *FinalRule, UDPOverr
 		if DialDest.Address.Family().IsDomain() {
 			resolvedUDPAddr.Store(DialDest.Address.Domain(), net.DestinationFromAddr(conn.RemoteAddr()).Address)
 		}
+		udpConn, _ := c.PacketConn.(*stdnet.UDPConn)
 		return &PacketWriter{
 			PacketConnWrapper: c,
+			udpConn:           udpConn,
 			Counter:           counter,
 			Handler:           h,
 			DefaultRule:       defaultRule,
@@ -591,6 +695,7 @@ func NewPacketWriter(conn net.Conn, h *Handler, defaultRule *FinalRule, UDPOverr
 
 type PacketWriter struct {
 	*net.PacketConnWrapper
+	udpConn *stdnet.UDPConn
 	stats.Counter
 	*Handler
 	DefaultRule *FinalRule
@@ -602,6 +707,10 @@ type PacketWriter struct {
 	// So, cache and keep the resolve result
 	ResolvedUDPAddr *utils.TypedSyncMap[string, net.Address]
 	OutGateway      net.Address
+
+	lastAllowedSet  bool
+	lastAllowedAddr netip.Addr
+	lastAllowedPort uint16
 }
 
 func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
@@ -649,6 +758,35 @@ func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 					}
 					if ip != nil {
 						b.UDP.Address, _ = w.ResolvedUDPAddr.LoadOrStore(b.UDP.Address.Domain(), ip)
+					}
+				}
+			}
+			if b.UDP.Address.Family().IsIP() {
+				ipAddr, ok := netip.AddrFromSlice(b.UDP.Address.IP())
+				if ok {
+					ipAddr = ipAddr.Unmap()
+					pNum := uint16(b.UDP.Port)
+					allowed := w.lastAllowedSet && w.lastAllowedPort == pNum && w.lastAllowedAddr == ipAddr
+					if !allowed {
+						if rule := w.matchFinalRule(net.Network_UDP, b.UDP.Address, b.UDP.Port, w.DefaultRule); rule != nil && rule.action == RuleAction_Block {
+							b.Release()
+							continue
+						}
+						w.lastAllowedSet = true
+						w.lastAllowedAddr = ipAddr
+						w.lastAllowedPort = pNum
+					}
+					if w.udpConn != nil {
+						n, err = w.udpConn.WriteToUDPAddrPort(b.Bytes(), netip.AddrPortFrom(ipAddr, pNum))
+						b.Release()
+						if err != nil {
+							buf.ReleaseMulti(mb)
+							return err
+						}
+						if w.Counter != nil {
+							w.Counter.Add(int64(n))
+						}
+						continue
 					}
 				}
 			}

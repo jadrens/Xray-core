@@ -373,7 +373,7 @@ func TestXrayOutboundECHSpliceEnableFlagAndE2E(t *testing.T) {
 		t.Fatal("ambiguous 0-byte EOF MUST NOT poison nonTLS13 cache")
 	}
 
-	// 3. Server-speaks-first (client writes nothing within 500ms) -> clean non-blocking fallback with firstWriteTimedOut=true.
+	// 3. Server-speaks-first (client writes nothing within 200ms) -> clean non-blocking fallback with firstWriteTimedOut=true.
 	upR3, upW3 := pipe.New(pipe.WithSizeLimit(64 * 1024))
 	_, dnW3 := pipe.New(pipe.WithSizeLimit(64 * 1024))
 	t.Cleanup(func() { _ = upW3.Close() })
@@ -382,7 +382,7 @@ func TestXrayOutboundECHSpliceEnableFlagAndE2E(t *testing.T) {
 		&transport.Link{Reader: upR3, Writer: dnW3},
 		dialer,
 		h.server,
-		&session.Outbound{Target: net.TCPDestination(net.DomainAddress("smtp.test"), 587)},
+		&session.Outbound{Target: net.TCPDestination(net.DomainAddress("smtp.test"), 2525)},
 		h.policyManager.ForLevel(0),
 	)
 	if err3 != nil || handled3 || dXTLS3 || !timedOut3 {
@@ -490,4 +490,36 @@ func makeTLS13DummyClientHello(t *testing.T, sni string) []byte {
 		t.Fatalf("unexpected dummy ClientHello len=%d", len(ch))
 	}
 	return ch
+}
+
+func TestXrayKnownNonTLSPortAndBackoff(t *testing.T) {
+	for _, port := range []net.Port{22, 80, 587, 3306, 6379} {
+		if !isKnownNonTLSPort(port) {
+			t.Fatalf("expected known non-TLS port %d to bypass", port)
+		}
+	}
+	for _, port := range []net.Port{443, 8443, 2525} {
+		if isKnownNonTLSPort(port) {
+			t.Fatalf("did not expect port %d in non-TLS bypass set", port)
+		}
+	}
+
+	c := newClientNonTLS13Cache(30 * time.Second)
+	dst := net.TCPDestination(net.DomainAddress("backoff.test"), 443)
+	now := time.Now()
+	if c.has(dst, now) {
+		t.Fatal("expected empty cache has() == false")
+	}
+	c.markBackoff(dst, now)
+	if !c.has(dst, now.Add(29*time.Second)) {
+		t.Fatal("expected 1st backoff TTL = 30s")
+	}
+	c.markBackoff(dst, now.Add(31*time.Second))
+	if !c.has(dst, now.Add(90*time.Second)) {
+		t.Fatal("expected 2nd backoff TTL to double to 60s")
+	}
+	c.clear(dst)
+	if c.has(dst, now.Add(40*time.Second)) {
+		t.Fatal("expected clear() to reset backoff cache entry")
+	}
 }

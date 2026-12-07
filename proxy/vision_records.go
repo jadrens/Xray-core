@@ -26,7 +26,7 @@ type visionTLSRecords struct {
 type visionUplinkRecords struct {
 	visionTLSRecords
 	// Direct data is forwarded only once a complete record is available.
-	pending []byte
+	pending buf.MultiBuffer
 	err     error
 }
 
@@ -77,12 +77,13 @@ func (w *VisionReader) validateDirectUplink(buffer buf.MultiBuffer, err error) (
 		}
 		data := b.Bytes()
 		complete := r.scan(data, true)
-		if complete > 0 && len(r.pending) > 0 {
-			ready = buf.MergeBytes(ready, r.pending)
-			r.pending = r.pending[:0]
+		if complete > 0 && !r.pending.IsEmpty() {
+			ready, r.pending = buf.MergeMulti(ready, r.pending)
 		}
 		if r.invalid {
-			ready = buf.MergeBytes(ready, data[:complete])
+			if complete > 0 {
+				ready = buf.MergeBytes(ready, data[:complete])
+			}
 			buf.ReleaseMulti(buffer[i:])
 			return ready, w.rejectDirectUplink(errVisionDirectRecord)
 		}
@@ -90,11 +91,24 @@ func (w *VisionReader) validateDirectUplink(buffer buf.MultiBuffer, err error) (
 			ready = append(ready, b)
 			continue
 		}
-		r.pending = append(r.pending, data[complete:]...)
-		ready = buf.MergeBytes(ready, data[:complete])
-		b.Release()
+		if complete == 0 {
+			r.pending = append(r.pending, b)
+			continue
+		}
+		tailLen := len(data) - complete
+		if complete <= tailLen {
+			ready = buf.MergeBytes(ready, data[:complete])
+			b.Advance(int32(complete))
+			r.pending = append(r.pending, b)
+		} else {
+			tail := buf.New()
+			_, _ = tail.Write(data[complete:])
+			b.Resize(0, int32(complete))
+			ready = append(ready, b)
+			r.pending = append(r.pending, tail)
+		}
 	}
-	if errors.Is(err, io.EOF) && len(r.pending) != 0 {
+	if errors.Is(err, io.EOF) && !r.pending.IsEmpty() {
 		return ready, w.rejectDirectUplink(io.ErrUnexpectedEOF)
 	}
 	return ready, err
@@ -102,7 +116,7 @@ func (w *VisionReader) validateDirectUplink(buffer buf.MultiBuffer, err error) (
 
 func (w *VisionReader) rejectDirectUplink(err error) error {
 	w.uplinkRecords.err = err
-	w.uplinkRecords.pending = nil
+	w.uplinkRecords.pending = buf.ReleaseMulti(w.uplinkRecords.pending)
 	xerrors.LogInfoInner(w.ctx, err, "closing REALITY connection after invalid Vision uplink")
 	SuppressOuterCloseNotify(w.conn)
 	_ = w.conn.Close()

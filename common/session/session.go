@@ -4,6 +4,7 @@ package session // import "github.com/xtls/xray-core/common/session"
 import (
 	"context"
 	"math/rand"
+	"sync/atomic"
 
 	c "github.com/xtls/xray-core/common/ctx"
 	"github.com/xtls/xray-core/common/errors"
@@ -56,6 +57,8 @@ type Inbound struct {
 	// CanSpliceCopy is a property for this connection
 	// 1 = can, 2 = after processing protocol info should be able to, 3 = cannot
 	CanSpliceCopy int
+	// ECHSpliceConfirmed flips true atomically when REALITY ECH-Splice receives TLS 1.3 ServerHello.
+	ECHSpliceConfirmed atomic.Bool
 }
 
 // Outbound is the metadata of an outbound connection.

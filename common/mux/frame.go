@@ -120,12 +120,11 @@ func (f *FrameMetadata) Unmarshal(reader io.Reader, readSourceAndLocal bool) err
 		return errors.New("invalid metalen ", metaLen)
 	}
 
-	b := buf.New()
-	defer b.Release()
-
-	if _, err := b.ReadFullFrom(reader, int32(metaLen)); err != nil {
+	var raw [512]byte
+	if _, err := io.ReadFull(reader, raw[:metaLen]); err != nil {
 		return err
 	}
+	b := buf.FromBytes(raw[:metaLen])
 	return f.UnmarshalFromBuffer(b, readSourceAndLocal)
 }
 

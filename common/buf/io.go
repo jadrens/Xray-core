@@ -55,17 +55,21 @@ func (r *TimeoutWrapperReader) ReadMultiBuffer() (MultiBuffer, error) {
 
 func (r *TimeoutWrapperReader) ReadMultiBufferTimeout(duration time.Duration) (MultiBuffer, error) {
 	if r.done == nil {
+		if tr, ok := r.Reader.(TimeoutReader); ok {
+			mb, err := tr.ReadMultiBufferTimeout(duration)
+			if r.Counter != nil && !mb.IsEmpty() {
+				r.Counter.Add(int64(mb.Len()))
+			}
+			return mb, err
+		}
 		r.done = make(chan struct{})
 		go func() {
 			r.mb, r.err = r.Reader.ReadMultiBuffer()
 			close(r.done)
 		}()
 	}
-	timeout := make(chan struct{})
-	go func() {
-		time.Sleep(duration)
-		close(timeout)
-	}()
+	timer := time.NewTimer(duration)
+	defer timer.Stop()
 	select {
 	case <-r.done:
 		r.done = nil
@@ -73,9 +77,13 @@ func (r *TimeoutWrapperReader) ReadMultiBufferTimeout(duration time.Duration) (M
 			r.Counter.Add(int64(r.mb.Len()))
 		}
 		return r.mb, r.err
-	case <-timeout:
+	case <-timer.C:
 		return nil, ErrReadTimeout
 	}
+}
+
+func (r *TimeoutWrapperReader) HasBuffered() bool {
+	return r.done != nil
 }
 
 func (r *TimeoutWrapperReader) Interrupt() {
@@ -120,26 +128,27 @@ func NewReader(reader io.Reader) Reader {
 		return mr
 	}
 
-	if isPacketReader(reader) {
+	iConn := reader
+	var counter stats.Counter
+	if statConn, ok := reader.(*stat.CounterConnection); ok {
+		iConn = statConn.Connection
+		counter = statConn.ReadCounter
+	}
+
+	if isPacketReader(iConn) {
 		return &PacketReader{
 			Reader: reader,
 		}
 	}
 
-	_, isFile := reader.(*os.File)
+	_, isFile := iConn.(*os.File)
 	if !isFile && useReadV() {
-		if sc, ok := reader.(syscall.Conn); ok {
+		if sc, ok := iConn.(syscall.Conn); ok {
 			rawConn, err := sc.SyscallConn()
 			if err != nil {
 				errors.LogInfoInner(context.Background(), err, "failed to get sysconn")
 			} else {
-				var counter stats.Counter
-
-				if statConn, ok := reader.(*stat.CounterConnection); ok {
-					reader = statConn.Connection
-					counter = statConn.ReadCounter
-				}
-				return NewReadVReader(reader, rawConn, counter)
+				return NewReadVReader(iConn, rawConn, counter)
 			}
 		}
 	}

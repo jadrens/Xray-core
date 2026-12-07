@@ -11,6 +11,7 @@ import (
 	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
+	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal/done"
 	"github.com/xtls/xray-core/core"
@@ -90,6 +91,8 @@ type ServerWorker struct {
 	sessionManager *SessionManager
 	done           *done.Instance
 	timer          *time.Ticker
+	lastSessionID  uint16
+	lastSession    *Session
 }
 
 func NewServerWorker(ctx context.Context, d routing.Dispatcher, link *transport.Link) (*ServerWorker, error) {
@@ -302,13 +305,45 @@ func (w *ServerWorker) handleStatusKeep(meta *FrameMetadata, reader *buf.Buffere
 		return nil
 	}
 
-	s, found := w.sessionManager.Get(meta.SessionID)
-	if !found {
-		// Notify remote peer to close this session.
-		closingWriter := NewResponseWriter(meta.SessionID, w.link.Writer, protocol.TransferTypeStream)
-		closingWriter.Close()
+	s := w.lastSession
+	if s == nil || s.ID != meta.SessionID || s.closedAtomic.Load() {
+		var found bool
+		s, found = w.sessionManager.Get(meta.SessionID)
+		if !found {
+			w.lastSession = nil
+			// Notify remote peer to close this session.
+			closingWriter := NewResponseWriter(meta.SessionID, w.link.Writer, protocol.TransferTypeStream)
+			closingWriter.Close()
 
-		return buf.Copy(NewStreamReader(reader), buf.Discard)
+			return buf.Copy(NewStreamReader(reader), buf.Discard)
+		}
+		w.lastSessionID = meta.SessionID
+		w.lastSession = s
+	}
+
+	if s.transferType == protocol.TransferTypePacket {
+		size, err := serial.ReadUint16(reader)
+		if err != nil {
+			return err
+		}
+		if size > buf.Size {
+			return errors.New("packet size too large: ", size)
+		}
+		b := buf.New()
+		if _, err := b.ReadFullFrom(reader, int32(size)); err != nil {
+			b.Release()
+			return err
+		}
+		if meta.Target.Network == net.Network_UDP {
+			dest := meta.Target
+			b.UDP = &dest
+		}
+		if wErr := s.output.WriteMultiBuffer(buf.MultiBuffer{b}); wErr != nil {
+			errors.LogInfoInner(context.Background(), wErr, "failed to write to downstream writer. closing session ", s.ID)
+			w.lastSession = nil
+			s.Close(false)
+		}
+		return nil
 	}
 
 	rr := s.NewReader(reader, &meta.Target)
@@ -316,6 +351,7 @@ func (w *ServerWorker) handleStatusKeep(meta *FrameMetadata, reader *buf.Buffere
 
 	if err != nil && buf.IsWriteError(err) {
 		errors.LogInfoInner(context.Background(), err, "failed to write to downstream writer. closing session ", s.ID)
+		w.lastSession = nil
 		s.Close(false)
 		return buf.Copy(rr, buf.Discard)
 	}

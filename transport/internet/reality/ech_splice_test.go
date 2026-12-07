@@ -873,3 +873,65 @@ func (a *atomicSliceCancel) get() bool {
 	defer a.mu.Unlock()
 	return a.v
 }
+
+func TestHasECHExtensionZeroAlloc(t *testing.T) {
+	noECH := buildTestClientHello("www.example.com", true)
+	if hasECHExtension(noECH) {
+		t.Fatal("expected hasECHExtension=false for normal ClientHello")
+	}
+	withECH := buildTestClientHello("cover.example.com", true, tlsExtension{typ: extECH, data: make([]byte, 64)})
+	if !hasECHExtension(withECH) {
+		t.Fatal("expected hasECHExtension=true when extECH present")
+	}
+	if allocs := testing.AllocsPerRun(50, func() {
+		if hasECHExtension(noECH) {
+			t.Fatal("unexpected true")
+		}
+		if !hasECHExtension(withECH) {
+			t.Fatal("unexpected false")
+		}
+	}); allocs != 0 {
+		t.Fatalf("expected 0 allocs in hasECHExtension, got %v", allocs)
+	}
+}
+
+func BenchmarkXrayHasECHExtension(b *testing.B) {
+	noECH := buildTestClientHello("www.example.com", true)
+	b.ReportAllocs()
+	for b.Loop() {
+		if hasECHExtension(noECH) {
+			b.Fatal("unexpected")
+		}
+	}
+}
+
+func BenchmarkXrayMaskUnmaskECHClientHello(b *testing.B) {
+	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		b.Fatal(err)
+	}
+	serverPub := priv.PublicKey()
+	serverPubBytes := serverPub.Bytes()
+	secret := "bench-secret-0123456789abcdef"
+	salt := deriveECHSalt(secret)
+	rawCH := buildTestClientHello("origin.example.com", true)
+	target := SpliceTarget{AddrType: echAtypDomain, Domain: "origin.example.com", Port: 443}
+	allowedSNIs := map[string]bool{"cover.example.com": true}
+	now := time.Now()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		ch, err := parseClientHello(rawCH)
+		if err != nil {
+			b.Fatal(err)
+		}
+		masked, err := MaskECHClientHelloParsed(ch, serverPub, serverPubBytes, salt, "cover.example.com", target, now)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if _, _, err := unmaskECHClientHelloWithKeys(masked, priv, serverPubBytes, salt[:], allowedSNIs, now, time.Minute, nil); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

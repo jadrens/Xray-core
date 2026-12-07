@@ -281,10 +281,10 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 		return errors.New("unable to set read deadline").Base(err)
 	}
 
-	first := buf.FromBytes(make([]byte, buf.Size))
-	first.Clear()
+	first := buf.New()
 	firstLen, errR := first.ReadFrom(connection)
 	if errR != nil {
+		first.Release()
 		return errR
 	}
 	errors.LogInfo(ctx, "firstLen = ", firstLen)
@@ -293,6 +293,12 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 		Reader: buf.NewReader(connection),
 		Buffer: buf.MultiBuffer{first},
 	}
+	dispatched := false
+	defer func() {
+		if !dispatched && !reader.Buffer.IsEmpty() {
+			reader.Buffer = buf.ReleaseMulti(reader.Buffer)
+		}
+	}()
 
 	var userSentID []byte // not MemoryAccount.ID
 	var request *protocol.RequestHeader
@@ -601,7 +607,8 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 	}
 
 	trafficState := proxy.NewTrafficState(userSentID)
-	if reality.IsNonTLS13Target(request.Destination()) {
+	if request.Command == protocol.RequestCommandTCP && requestAddons.Flow == vless.XRV && reality.IsNonTLS13Target(request.Destination()) {
+		inbound.CanSpliceCopy = 3
 		trafficState.DisableXtls = true
 		trafficState.EnableXtls = false
 		errors.LogInfo(ctx, "REALITY ECH-Splice fallback: disabling XTLS for non-TLS1.3 target ", request.Destination())
@@ -623,6 +630,7 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 		}
 	}
 
+	dispatched = true
 	if request.Command == protocol.RequestCommandRvs {
 		r, err := h.GetReverse(account)
 		if err != nil {

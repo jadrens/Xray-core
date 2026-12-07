@@ -8,9 +8,8 @@ package proxy
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"io"
-	"math/big"
+	"math/rand/v2"
 	"runtime"
 	"strconv"
 	"time"
@@ -298,16 +297,20 @@ func (w *VisionReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 
 	if *switchToDirectCopy {
 		// XTLS Vision processes TLS-like conn's input and rawInput
-		if inputBuffer, err := buf.ReadFrom(w.input); err == nil && !inputBuffer.IsEmpty() {
-			buffer, _ = buf.MergeMulti(buffer, inputBuffer)
+		if w.input.Len() > 0 {
+			if inputBuffer, err := buf.ReadFrom(w.input); err == nil && !inputBuffer.IsEmpty() {
+				buffer, _ = buf.MergeMulti(buffer, inputBuffer)
+			}
 		}
 		*w.input = bytes.Reader{} // release memory
 		w.input = nil
 
 		var rawBuffer buf.MultiBuffer
 		if raw := *w.rawInput; raw != nil {
-			if rawInputBuffer, err := buf.ReadFrom(raw); err == nil && !rawInputBuffer.IsEmpty() {
-				rawBuffer = rawInputBuffer
+			if raw.Len() > 0 {
+				if rawInputBuffer, err := buf.ReadFrom(raw); err == nil && !rawInputBuffer.IsEmpty() {
+					rawBuffer = rawInputBuffer
+				}
 			}
 			// *raw = bytes.Buffer{} // may not be suitable for Go 1.27.3+
 		}
@@ -417,7 +420,7 @@ func (w *VisionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 				}
 			}
 			canDirect := w.trafficState.EnableXtls && !mb.IsEmpty() && w.records.atCiphertextBoundary()
-			isComplete := !w.trafficState.EnableXtls && IsCompleteRecord(mb)
+			isComplete := !w.trafficState.EnableXtls && w.trafficState.IsTLS && !mb.IsEmpty() && IsCompleteRecord(mb)
 			longPadding := w.trafficState.IsTLS
 			var finalCmd byte = CommandPaddingContinue
 			if canDirect {
@@ -473,56 +476,57 @@ func (w *VisionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 
 // IsCompleteRecord Is complete tls data record
 func IsCompleteRecord(buffer buf.MultiBuffer) bool {
-	b := make([]byte, buffer.Len())
-	if buffer.Copy(b) != int(buffer.Len()) {
-		panic("impossible bytes allocation")
+	if buffer.IsEmpty() {
+		return false
 	}
 	var headerLen int = 5
 	var recordLen int
 
-	totalLen := len(b)
-	i := 0
-	for i < totalLen {
-		// record header: 0x17 0x3 0x3 + 2 bytes length
-		if headerLen > 0 {
-			data := b[i]
-			i++
-			switch headerLen {
-			case 5:
-				if data != 0x17 {
-					return false
+	for _, bufItem := range buffer {
+		if bufItem.IsEmpty() {
+			continue
+		}
+		b := bufItem.Bytes()
+		i := 0
+		for i < len(b) {
+			if headerLen > 0 {
+				data := b[i]
+				i++
+				switch headerLen {
+				case 5:
+					if data != 0x17 {
+						return false
+					}
+				case 4:
+					if data != 0x03 {
+						return false
+					}
+				case 3:
+					if data != 0x03 {
+						return false
+					}
+				case 2:
+					recordLen = int(data) << 8
+				case 1:
+					recordLen |= int(data)
 				}
-			case 4:
-				if data != 0x03 {
-					return false
+				headerLen--
+			} else if recordLen > 0 {
+				remaining := len(b) - i
+				if remaining < recordLen {
+					recordLen -= remaining
+					i = len(b)
+				} else {
+					i += recordLen
+					recordLen = 0
+					headerLen = 5
 				}
-			case 3:
-				if data != 0x03 {
-					return false
-				}
-			case 2:
-				recordLen = int(data) << 8
-			case 1:
-				recordLen = recordLen | int(data)
-			}
-			headerLen--
-		} else if recordLen > 0 {
-			remaining := totalLen - i
-			if remaining < recordLen {
-				return false
 			} else {
-				i += recordLen
-				recordLen = 0
-				headerLen = 5
+				return false
 			}
-		} else {
-			return false
 		}
 	}
-	if headerLen == 5 && recordLen == 0 {
-		return true
-	}
-	return false
+	return headerLen == 5 && recordLen == 0
 }
 
 // ReshapeMultiBuffer prepare multi buffer for padding structure (max 21 bytes)
@@ -537,7 +541,6 @@ func ReshapeMultiBuffer(ctx context.Context, buffer buf.MultiBuffer) buf.MultiBu
 		return buffer
 	}
 	mb2 := make(buf.MultiBuffer, 0, len(buffer)+needReshape)
-	toPrint := ""
 	for i, buffer1 := range buffer {
 		if buffer1.Len() >= buf.Size-21 {
 			index := int32(bytes.LastIndex(buffer1.Bytes(), TlsApplicationDataStart))
@@ -548,15 +551,13 @@ func ReshapeMultiBuffer(ctx context.Context, buffer buf.MultiBuffer) buf.MultiBu
 			buffer2.Write(buffer1.BytesFrom(index))
 			buffer1.Resize(0, index)
 			mb2 = append(mb2, buffer1, buffer2)
-			toPrint += " " + strconv.Itoa(int(buffer1.Len())) + " " + strconv.Itoa(int(buffer2.Len()))
 		} else {
 			mb2 = append(mb2, buffer1)
-			toPrint += " " + strconv.Itoa(int(buffer1.Len()))
 		}
 		buffer[i] = nil
 	}
 	buffer = buffer[:0]
-	errors.LogDebug(ctx, "ReshapeMultiBuffer ", toPrint)
+	errors.LogDebug(ctx, "ReshapeMultiBuffer ", len(buffer), " -> ", len(mb2))
 	return mb2
 }
 
@@ -568,17 +569,14 @@ func XtlsPadding(b *buf.Buffer, command byte, userUUID *[]byte, longPadding bool
 		contentLen = b.Len()
 	}
 	if contentLen < int32(testseed[0]) && longPadding {
-		l, err := rand.Int(rand.Reader, big.NewInt(int64(testseed[1])))
-		if err != nil {
-			errors.LogDebugInner(ctx, err, "failed to generate padding")
+		if testseed[1] > 0 {
+			paddingLen = rand.Int32N(int32(testseed[1]))
 		}
-		paddingLen = int32(l.Int64()) + int32(testseed[2]) - contentLen
+		paddingLen += int32(testseed[2]) - contentLen
 	} else {
-		l, err := rand.Int(rand.Reader, big.NewInt(int64(testseed[3])))
-		if err != nil {
-			errors.LogDebugInner(ctx, err, "failed to generate padding")
+		if testseed[3] > 0 {
+			paddingLen = rand.Int32N(int32(testseed[3]))
 		}
-		paddingLen = int32(l.Int64())
 	}
 	if paddingLen > buf.Size-21-contentLen {
 		paddingLen = buf.Size - 21 - contentLen
@@ -840,8 +838,6 @@ func CopyRawConnIfExist(ctx context.Context, readerConn net.Conn, writerConn net
 	}
 
 	for {
-		inbound := session.InboundFromContext(ctx)
-		outbounds := session.OutboundsFromContext(ctx)
 		splice := inbound.CanSpliceCopy == 1
 		for _, ob := range outbounds {
 			if ob.CanSpliceCopy != 1 {

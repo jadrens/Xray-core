@@ -23,6 +23,7 @@ import (
 	goreality "github.com/xtls/reality"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
+	"github.com/xtls/xray-core/common/bytespool"
 	xrayerrors "github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
@@ -87,8 +88,8 @@ func deriveECHSalt(secret string) [32]byte {
 }
 
 func deriveECHAEAD(shared, salt []byte, ephPub, serverPub []byte, cfgID byte) (cipher.AEAD, []byte, error) {
-	info := make([]byte, 0, 31+32+32+1)
-	info = append(info, "xray-reality-ech-splice-v2-aead"...)
+	var infoBuf [96]byte
+	info := append(infoBuf[:0], "xray-reality-ech-splice-v2-aead"...)
 	info = append(info, ephPub...)
 	info = append(info, serverPub...)
 	info = append(info, cfgID)
@@ -108,18 +109,25 @@ func deriveECHAEAD(shared, salt []byte, ephPub, serverPub []byte, cfgID byte) (c
 	return aead, keyMaterial[16:28], nil
 }
 
-func buildECHOuterAAD(rawRecord []byte, echExtDataOffset, payloadLen int) ([]byte, error) {
+func buildECHOuterAADInto(dst, rawRecord []byte, echExtDataOffset, payloadLen int) ([]byte, error) {
 	start := echExtDataOffset + echExtHeaderLen
 	end := start + payloadLen
 	if echExtDataOffset < 0 || payloadLen < 0 || end > len(rawRecord) {
 		return nil, errors.New("ECH payload bounds out of range")
 	}
-	aad := make([]byte, len(rawRecord))
-	copy(aad, rawRecord)
-	for i := start; i < end; i++ {
-		aad[i] = 0
+	var aad []byte
+	if len(rawRecord) <= cap(dst) {
+		aad = dst[:len(rawRecord)]
+	} else {
+		aad = make([]byte, len(rawRecord))
 	}
+	copy(aad, rawRecord)
+	clear(aad[start:end])
 	return aad, nil
+}
+
+func buildECHOuterAAD(rawRecord []byte, echExtDataOffset, payloadLen int) ([]byte, error) {
+	return buildECHOuterAADInto(nil, rawRecord, echExtDataOffset, payloadLen)
 }
 
 // SpliceTarget describes the decoded destination embedded in ECH metadata.
@@ -250,12 +258,13 @@ type nonTLS13Key struct {
 }
 
 type nonTLS13CacheStore struct {
+	count   atomic.Int32
 	mu      sync.RWMutex
-	entries map[nonTLS13Key]time.Time
+	entries map[nonTLS13Key]int64
 }
 
 var globalNonTLS13Cache = &nonTLS13CacheStore{
-	entries: make(map[nonTLS13Key]time.Time),
+	entries: make(map[nonTLS13Key]int64),
 }
 
 func makeNonTLS13Key(dest net.Destination) nonTLS13Key {
@@ -276,12 +285,12 @@ func MarkNonTLS13Target(dest net.Destination) {
 		return
 	}
 	key := makeNonTLS13Key(dest)
-	now := time.Now()
+	nowNano := time.Now().UnixNano()
 	globalNonTLS13Cache.mu.Lock()
 	defer globalNonTLS13Cache.mu.Unlock()
 	if len(globalNonTLS13Cache.entries) >= maxNonTLS13Entries {
 		for k, exp := range globalNonTLS13Cache.entries {
-			if !now.Before(exp) {
+			if nowNano >= exp {
 				delete(globalNonTLS13Cache.entries, k)
 			}
 		}
@@ -294,16 +303,17 @@ func MarkNonTLS13Target(dest net.Destination) {
 			}
 		}
 	}
-	globalNonTLS13Cache.entries[key] = now.Add(nonTLS13CacheTTL)
+	globalNonTLS13Cache.entries[key] = nowNano + nonTLS13CacheTTL.Nanoseconds()
+	globalNonTLS13Cache.count.Store(int32(len(globalNonTLS13Cache.entries)))
 }
 
 // IsNonTLS13Target checks whether a target was recently marked as non-TLS1.3.
 func IsNonTLS13Target(dest net.Destination) bool {
-	if !dest.IsValid() || dest.Address == nil {
+	if globalNonTLS13Cache.count.Load() == 0 || !dest.IsValid() || dest.Address == nil {
 		return false
 	}
 	key := makeNonTLS13Key(dest)
-	now := time.Now()
+	nowNano := time.Now().UnixNano()
 
 	globalNonTLS13Cache.mu.RLock()
 	exp, ok := globalNonTLS13Cache.entries[key]
@@ -311,10 +321,11 @@ func IsNonTLS13Target(dest net.Destination) bool {
 	if !ok {
 		return false
 	}
-	if !now.Before(exp) {
+	if nowNano >= exp {
 		globalNonTLS13Cache.mu.Lock()
-		if curExp, stillOk := globalNonTLS13Cache.entries[key]; stillOk && !now.Before(curExp) {
+		if curExp, stillOk := globalNonTLS13Cache.entries[key]; stillOk && nowNano >= curExp {
 			delete(globalNonTLS13Cache.entries, key)
+			globalNonTLS13Cache.count.Store(int32(len(globalNonTLS13Cache.entries)))
 		}
 		globalNonTLS13Cache.mu.Unlock()
 		return false
@@ -324,9 +335,9 @@ func IsNonTLS13Target(dest net.Destination) bool {
 
 type replayShard struct {
 	mu       sync.Mutex
-	genStart time.Time
-	curr     map[[32]byte]time.Time
-	prev     map[[32]byte]time.Time
+	genStart int64
+	curr     map[[32]byte]int64
+	prev     map[[32]byte]int64
 }
 
 type shardedReplayCache struct {
@@ -335,10 +346,11 @@ type shardedReplayCache struct {
 
 func newShardedReplayCache(now time.Time) *shardedReplayCache {
 	c := &shardedReplayCache{}
+	nowNano := now.UnixNano()
 	for i := range c.shards {
-		c.shards[i].genStart = now
-		c.shards[i].curr = make(map[[32]byte]time.Time)
-		c.shards[i].prev = make(map[[32]byte]time.Time)
+		c.shards[i].genStart = nowNano
+		c.shards[i].curr = make(map[[32]byte]int64)
+		c.shards[i].prev = make(map[[32]byte]int64)
 	}
 	return c
 }
@@ -361,22 +373,24 @@ func (c *shardedReplayCache) seenOrInsert(eph [32]byte, now time.Time, skew time
 	if rotateWindow < 10*time.Second {
 		rotateWindow = 10 * time.Second
 	}
-	if now.Sub(s.genStart) >= rotateWindow {
+	nowNano := now.UnixNano()
+	rotNano := rotateWindow.Nanoseconds()
+	if nowNano-s.genStart >= rotNano {
 		s.prev = s.curr
-		s.curr = make(map[[32]byte]time.Time)
-		s.genStart = now
+		s.curr = make(map[[32]byte]int64)
+		s.genStart = nowNano
 	}
 
-	if exp, ok := s.curr[eph]; ok && now.Before(exp) {
+	if exp, ok := s.curr[eph]; ok && nowNano < exp {
 		return replayDuplicate
 	}
-	if exp, ok := s.prev[eph]; ok && now.Before(exp) {
+	if exp, ok := s.prev[eph]; ok && nowNano < exp {
 		return replayDuplicate
 	}
 	if len(s.curr) >= maxReplayPerShard {
 		// Evict expired entries from curr before failing closed.
 		for k, exp := range s.curr {
-			if !now.Before(exp) {
+			if nowNano >= exp {
 				delete(s.curr, k)
 			}
 		}
@@ -384,7 +398,7 @@ func (c *shardedReplayCache) seenOrInsert(eph [32]byte, now time.Time, skew time
 			return replayFull
 		}
 	}
-	s.curr[eph] = now.Add(2 * rotateWindow)
+	s.curr[eph] = nowNano + 2*rotNano
 	return replayOK
 }
 
@@ -392,6 +406,8 @@ type tlsExtension struct {
 	typ  uint16
 	data []byte
 }
+
+type ParsedClientHello = parsedClientHello
 
 type parsedClientHello struct {
 	recordVer        [2]byte
@@ -401,6 +417,7 @@ type parsedClientHello struct {
 	cipherSuites     []byte
 	compression      []byte
 	extensions       []tlsExtension
+	extBuf           [24]tlsExtension
 	sni              string
 	sniExtIdx        int
 	echExtIdx        int
@@ -408,6 +425,67 @@ type parsedClientHello struct {
 	offersTLS13      bool
 	hasPreSharedKey  bool
 	hasEarlyData     bool
+}
+
+// hasECHExtension scans a complete single-record TLS ClientHello without allocating.
+func hasECHExtension(record []byte) bool {
+	if len(record) < 5+4+34+1 || record[0] != 0x16 {
+		return false
+	}
+	recLen := int(binary.BigEndian.Uint16(record[3:5]))
+	if len(record) != 5+recLen || record[5] != 0x01 {
+		return false
+	}
+	hsLen := int(record[6])<<16 | int(record[7])<<8 | int(record[8])
+	if 4+hsLen != recLen {
+		return false
+	}
+	body := record[9:]
+	pos := 34
+	if pos >= len(body) {
+		return false
+	}
+	sidLen := int(body[pos])
+	pos += 1 + sidLen
+	if pos+2 > len(body) {
+		return false
+	}
+	csLen := int(binary.BigEndian.Uint16(body[pos : pos+2]))
+	pos += 2 + csLen
+	if pos >= len(body) {
+		return false
+	}
+	compLen := int(body[pos])
+	pos += 1 + compLen
+	if pos+2 > len(body) {
+		return false
+	}
+	extTotalLen := int(binary.BigEndian.Uint16(body[pos : pos+2]))
+	pos += 2
+	end := pos + extTotalLen
+	if end != len(body) {
+		return false
+	}
+	for pos+4 <= end {
+		typ := binary.BigEndian.Uint16(body[pos : pos+2])
+		extLen := int(binary.BigEndian.Uint16(body[pos+2 : pos+4]))
+		pos += 4
+		if pos+extLen > end {
+			return false
+		}
+		if typ == extECH {
+			return true
+		}
+		pos += extLen
+	}
+	return false
+}
+
+func insertTLSExtension(exts []tlsExtension, idx int, ext tlsExtension) []tlsExtension {
+	exts = append(exts, tlsExtension{})
+	copy(exts[idx+1:], exts[idx:])
+	exts[idx] = ext
+	return exts
 }
 
 func parseClientHello(record []byte) (*parsedClientHello, error) {
@@ -440,6 +518,7 @@ func parseClientHello(record []byte) (*parsedClientHello, error) {
 		echExtIdx:        -1,
 		echExtDataOffset: -1,
 	}
+	ch.extensions = ch.extBuf[:0]
 	copy(ch.random[:], body[2:34])
 	pos := 34
 
@@ -780,6 +859,21 @@ func MaskECHClientHello(orig []byte, serverPub *ecdh.PublicKey, secret, coverSNI
 	if err != nil {
 		return nil, err
 	}
+	salt := deriveECHSalt(secret)
+	return MaskECHClientHelloParsed(ch, serverPub, serverPub.Bytes(), salt, coverSNI, target, now)
+}
+
+// MaskECHClientHelloParsed masks a pre-parsed TLS 1.3 ClientHello using precomputed salt and server public key bytes.
+func MaskECHClientHelloParsed(ch *ParsedClientHello, serverPub *ecdh.PublicKey, serverPubBytes []byte, salt [32]byte, coverSNI string, target SpliceTarget, now time.Time) ([]byte, error) {
+	if ch == nil || serverPub == nil || len(serverPubBytes) != 32 {
+		return nil, errors.New("invalid ECH-Splice mask parameters")
+	}
+	if err := validateCoverSNI(coverSNI); err != nil {
+		return nil, err
+	}
+	if err := validateTargetHost(target); err != nil {
+		return nil, err
+	}
 	if !ch.offersTLS13 {
 		return nil, errors.New("ClientHello does not offer TLS 1.3")
 	}
@@ -800,7 +894,8 @@ func MaskECHClientHello(orig []byte, serverPub *ecdh.PublicKey, secret, coverSNI
 		origECH = ch.extensions[ch.echExtIdx].data
 	}
 
-	pt := make([]byte, 0, 128)
+	var ptStack [256]byte
+	pt := ptStack[:0]
 	pt = append(pt, echPayloadVersion)
 	var tsBuf [8]byte
 	binary.BigEndian.PutUint64(tsBuf[:], uint64(now.UnixMilli()))
@@ -833,7 +928,16 @@ func MaskECHClientHello(orig []byte, serverPub *ecdh.PublicKey, secret, coverSNI
 	targetCTLen := computeRFC9849CTLen(len(pt) + 2)
 	padLen := (targetCTLen - 16) - (len(pt) + 2)
 	if padLen > 0 {
-		pt = append(pt, make([]byte, padLen)...)
+		oldLen := len(pt)
+		need := oldLen + padLen + 2
+		if need <= cap(pt) {
+			pt = pt[:oldLen+padLen]
+			clear(pt[oldLen:])
+		} else {
+			ext := make([]byte, need)
+			copy(ext, pt)
+			pt = ext[:oldLen+padLen]
+		}
 	}
 	binary.BigEndian.PutUint16(u16[:], uint16(padLen))
 	pt = append(pt, u16[:]...)
@@ -854,8 +958,7 @@ func MaskECHClientHello(orig []byte, serverPub *ecdh.PublicKey, secret, coverSNI
 	}
 	cfgID := cfgIDBuf[0]
 
-	salt := deriveECHSalt(secret)
-	aead, nonce, err := deriveECHAEAD(shared, salt[:], ephPubBytes, serverPub.Bytes(), cfgID)
+	aead, nonce, err := deriveECHAEAD(shared, salt[:], ephPubBytes, serverPubBytes, cfgID)
 	if err != nil {
 		return nil, err
 	}
@@ -866,11 +969,7 @@ func MaskECHClientHello(orig []byte, serverPub *ecdh.PublicKey, secret, coverSNI
 		ch.extensions[ch.sniExtIdx].data = outerSNIData
 	} else {
 		insertAt := findSyntheticSNIInsertIdx(ch.extensions)
-		updated := make([]tlsExtension, 0, len(ch.extensions)+1)
-		updated = append(updated, ch.extensions[:insertAt]...)
-		updated = append(updated, tlsExtension{typ: extServerName, data: outerSNIData})
-		updated = append(updated, ch.extensions[insertAt:]...)
-		ch.extensions = updated
+		ch.extensions = insertTLSExtension(ch.extensions, insertAt, tlsExtension{typ: extServerName, data: outerSNIData})
 		effectiveSNIIdx = insertAt
 		if ch.echExtIdx >= insertAt {
 			ch.echExtIdx++
@@ -891,26 +990,23 @@ func MaskECHClientHello(orig []byte, serverPub *ecdh.PublicKey, secret, coverSNI
 		ch.extensions[ch.echExtIdx].data = echExt
 	} else {
 		echInsertAt := findECHInsertIdx(ch.extensions, effectiveSNIIdx)
-		updated := make([]tlsExtension, 0, len(ch.extensions)+1)
-		updated = append(updated, ch.extensions[:echInsertAt]...)
-		updated = append(updated, tlsExtension{typ: extECH, data: echExt})
-		updated = append(updated, ch.extensions[echInsertAt:]...)
-		ch.extensions = updated
+		ch.extensions = insertTLSExtension(ch.extensions, echInsertAt, tlsExtension{typ: extECH, data: echExt})
 	}
 
 	outer, echDataOffset, err := ch.serializeWithECHOffset()
 	if err != nil {
 		return nil, err
 	}
-	aad, err := buildECHOuterAAD(outer, echDataOffset, targetCTLen)
+	var aadStack [1024]byte
+	aad, err := buildECHOuterAADInto(aadStack[:], outer, echDataOffset, targetCTLen)
 	if err != nil {
 		return nil, err
 	}
-	ct := aead.Seal(nil, nonce, pt, aad)
+	ctStart := echDataOffset + echExtHeaderLen
+	ct := aead.Seal(outer[ctStart:ctStart], nonce, pt, aad)
 	if len(ct) != targetCTLen {
 		return nil, errors.New("unexpected sealed ciphertext length")
 	}
-	copy(outer[echDataOffset+echExtHeaderLen:echDataOffset+echExtHeaderLen+targetCTLen], ct)
 	return outer, nil
 }
 
@@ -998,11 +1094,13 @@ func unmaskECHClientHelloWithKeys(
 	if err != nil {
 		return nil, SpliceTarget{}, err
 	}
-	aad, err := buildECHOuterAAD(raw, ch.echExtDataOffset, payloadLen)
+	var aadStack [1024]byte
+	aad, err := buildECHOuterAADInto(aadStack[:], raw, ch.echExtDataOffset, payloadLen)
 	if err != nil {
 		return nil, SpliceTarget{}, err
 	}
-	pt, err := aead.Open(nil, nonce, ct, aad)
+	var ptStack [512]byte
+	pt, err := aead.Open(ptStack[:0], nonce, ct, aad)
 	if err != nil {
 		return nil, SpliceTarget{}, errors.New("ECH AEAD authentication failed")
 	}
@@ -1074,7 +1172,7 @@ func unmaskECHClientHelloWithKeys(
 	if pos+origSNILen > len(pt) {
 		return nil, SpliceTarget{}, errors.New("truncated origSNI bytes")
 	}
-	origSNI := append([]byte(nil), pt[pos:pos+origSNILen]...)
+	origSNI := pt[pos : pos+origSNILen]
 	pos += origSNILen
 
 	if origSNIIdx >= 0 && origSNILen == 0 {
@@ -1097,7 +1195,7 @@ func unmaskECHClientHelloWithKeys(
 	if pos+origECHLen+2 > len(pt) {
 		return nil, SpliceTarget{}, errors.New("truncated origECH data")
 	}
-	origECH := append([]byte(nil), pt[pos:pos+origECHLen]...)
+	origECH := pt[pos : pos+origECHLen]
 	pos += origECHLen
 
 	padLen := int(binary.BigEndian.Uint16(pt[len(pt)-2:]))
@@ -1300,40 +1398,47 @@ const (
 // InspectClientFirstWrite determines whether initial client payload contains a complete
 // TLS 1.3 ClientHello suitable for ECH-Splice.
 func InspectClientFirstWrite(data []byte) (FirstWriteVerdict, int, error) {
+	verdict, total, _, err := InspectClientFirstWriteParsed(data)
+	return verdict, total, err
+}
+
+// InspectClientFirstWriteParsed inspects initial client payload and returns the parsed
+// ClientHello when the verdict is FirstWriteTLS13 so callers can mask without re-parsing.
+func InspectClientFirstWriteParsed(data []byte) (FirstWriteVerdict, int, *ParsedClientHello, error) {
 	if len(data) == 0 {
-		return FirstWriteNeedMore, 0, nil
+		return FirstWriteNeedMore, 0, nil, nil
 	}
 	if data[0] != 0x16 {
-		return FirstWriteNonTLS, 0, nil
+		return FirstWriteNonTLS, 0, nil, nil
 	}
 	if len(data) < 5 {
-		return FirstWriteNeedMore, 0, nil
+		return FirstWriteNeedMore, 0, nil, nil
 	}
 	if data[1] != 0x03 || data[2] < 0x01 || data[2] > 0x04 {
-		return FirstWriteNonTLS, 0, nil
+		return FirstWriteNonTLS, 0, nil, nil
 	}
 	n := int(binary.BigEndian.Uint16(data[3:5]))
 	if n < 4 || n > 16384 {
-		return FirstWriteNonTLS, 0, nil
+		return FirstWriteNonTLS, 0, nil, nil
 	}
 	total := 5 + n
 	if len(data) >= 6 && data[5] != 0x01 {
-		return FirstWriteNonTLS, 0, nil
+		return FirstWriteNonTLS, 0, nil, nil
 	}
 	if len(data) < total {
-		return FirstWriteNeedMore, total, nil
+		return FirstWriteNeedMore, total, nil, nil
 	}
 	ch, err := parseClientHello(data[:total])
 	if err != nil {
-		return FirstWriteNonTLS, total, err
+		return FirstWriteNonTLS, total, nil, err
 	}
 	if !ch.offersTLS13 {
-		return FirstWriteTLSNon13, total, nil
+		return FirstWriteTLSNon13, total, nil, nil
 	}
 	if ch.hasPreSharedKey || ch.hasEarlyData {
-		return FirstWriteBypassTLS13, total, nil
+		return FirstWriteBypassTLS13, total, nil, nil
 	}
-	return FirstWriteTLS13, total, nil
+	return FirstWriteTLS13, total, ch, nil
 }
 
 // ReadSpliceServerHello reads from conn until a full ServerHello/Alert is classified or timeout/EOF occurs.
@@ -1342,7 +1447,9 @@ func ReadSpliceServerHello(conn stdnet.Conn, timeout time.Duration) ([]byte, Ser
 		_ = conn.SetReadDeadline(time.Now().Add(timeout))
 		defer func() { _ = conn.SetReadDeadline(time.Time{}) }()
 	}
-	var shBuf [maxProbeServerHello]byte
+	shPool := bytespool.Alloc(maxProbeServerHello)
+	defer bytespool.Free(shPool)
+	shBuf := shPool[:maxProbeServerHello]
 	total := 0
 	var kind ServerHelloKind
 	var rerr error
@@ -1363,7 +1470,9 @@ func ReadSpliceServerHello(conn stdnet.Conn, timeout time.Duration) ([]byte, Ser
 	if total == 0 {
 		return nil, kind, rerr
 	}
-	return append([]byte(nil), shBuf[:total]...), kind, rerr
+	out := make([]byte, total)
+	copy(out, shBuf[:total])
+	return out, kind, rerr
 }
 
 // IsTLS13ServerHello validates that a TLS record contains a genuine TLS 1.3 ServerHello
@@ -1471,15 +1580,16 @@ func readInitialClientHello(conn net.Conn) ([]byte, error) {
 		return bufData, nil
 	}
 	targetTotal := 5 + recLen
-	tmp := make([]byte, 2048)
+	if cap(bufData) < targetTotal {
+		grown := make([]byte, len(bufData), targetTotal)
+		copy(grown, bufData)
+		bufData = grown
+	}
 	for len(bufData) < targetTotal {
-		rem := targetTotal - len(bufData)
-		if rem > len(tmp) {
-			rem = len(tmp)
-		}
-		n, err := conn.Read(tmp[:rem])
+		cur := len(bufData)
+		n, err := conn.Read(bufData[cur:targetTotal])
 		if n > 0 {
-			bufData = append(bufData, tmp[:n]...)
+			bufData = bufData[:cur+n]
 			if len(bufData) >= 6 && bufData[5] != 0x01 {
 				return bufData, nil
 			}
@@ -1518,7 +1628,7 @@ func (h *SpliceHandler) HandleOrPassThrough(conn net.Conn) (net.Conn, bool, erro
 		return passThrough()
 	}
 	recLen := int(binary.BigEndian.Uint16(raw[3:5]))
-	if len(raw) != 5+recLen {
+	if len(raw) != 5+recLen || !hasECHExtension(raw) {
 		return passThrough()
 	}
 
@@ -1613,7 +1723,8 @@ func (h *SpliceHandler) serveSplicedDirect(clientConn net.Conn, origCH []byte, d
 	if setter, ok := targetConn.(interface{ SetReadDeadline(time.Time) error }); ok {
 		_ = setter.SetReadDeadline(time.Now().Add(probeServerHelloTimeout))
 	}
-	var shBuf [maxProbeServerHello]byte
+	shPool := bytespool.Alloc(maxProbeServerHello)
+	shBuf := shPool[:maxProbeServerHello]
 	shTotal := 0
 	var kind ServerHelloKind
 	for shTotal < len(shBuf) {
@@ -1637,22 +1748,28 @@ func (h *SpliceHandler) serveSplicedDirect(clientConn net.Conn, origCH []byte, d
 	case shTLS13:
 		// ok
 	case shHRR:
+		bytespool.Free(shPool)
 		xrayerrors.LogInfo(context.Background(), "REALITY ECH-Splice: target ", dest, " sent HelloRetryRequest, aborting splice without poisoning TLS 1.3 cache")
 		return
 	case shAlert:
+		bytespool.Free(shPool)
 		xrayerrors.LogInfo(context.Background(), "REALITY ECH-Splice: target ", dest, " sent TLS Alert, aborting splice without poisoning TLS 1.3 cache")
 		return
 	case shNonTLS13:
+		bytespool.Free(shPool)
 		MarkNonTLS13Target(dest)
 		xrayerrors.LogInfo(context.Background(), "REALITY ECH-Splice: target ", dest, " is not TLS 1.3, aborting splice for REALITY fallback (enableXTLS=false)")
 		return
 	default:
+		bytespool.Free(shPool)
 		// Incomplete/EOF/timeout before a ServerHello: abort cleanly without marking nonTLS13.
 		xrayerrors.LogInfo(context.Background(), "REALITY ECH-Splice: target ", dest, " failed ServerHello read before confirmation")
 		return
 	}
 
-	if _, err := writeAll(clientConn, shBuf[:shTotal]); err != nil {
+	_, writeErr := writeAll(clientConn, shBuf[:shTotal])
+	bytespool.Free(shPool)
+	if writeErr != nil {
 		return
 	}
 
@@ -1721,14 +1838,23 @@ func (r *splicePrefixReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 		var mb buf.MultiBuffer
 		for len(p) > 0 {
 			b := buf.New()
-			n := copy(b.Extend(buf.Size), p)
-			b.Resize(0, int32(n))
+			n, _ := b.Write(p)
 			mb = append(mb, b)
 			p = p[n:]
 		}
 		return mb, nil
 	}
 	return r.reader.ReadMultiBuffer()
+}
+
+func (r *splicePrefixReader) HasBuffered() bool {
+	if len(r.prefix) > 0 {
+		return true
+	}
+	if hb, ok := r.reader.(interface{ HasBuffered() bool }); ok {
+		return hb.HasBuffered()
+	}
+	return false
 }
 
 func (r *splicePrefixReader) ReadMultiBufferTimeout(timeout time.Duration) (buf.MultiBuffer, error) {
@@ -1794,6 +1920,17 @@ func (w *spliceGateWriter) stopTimer() {
 	}
 }
 
+func (w *spliceGateWriter) confirmSpliced() {
+	w.confirmed.Store(true)
+	xrayerrors.LogInfo(context.Background(), "REALITY ECH-Splice: spliced ", w.clientConn.RemoteAddr(), " -> ", w.dest, " (TLS 1.3 confirmed)")
+	if w.inbound != nil {
+		// Set CanSpliceCopy synchronously on responseDone before CopyRawConnIfExist's next iteration,
+		// and flip atomic ECHSpliceConfirmed for cross-goroutine uplink splice transitions.
+		w.inbound.CanSpliceCopy = 1
+		w.inbound.ECHSpliceConfirmed.Store(true)
+	}
+}
+
 func (w *spliceGateWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	if w.confirmed.Load() {
 		return w.rawWriter.WriteMultiBuffer(mb)
@@ -1801,6 +1938,25 @@ func (w *spliceGateWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	if w.decided.Load() {
 		buf.ReleaseMulti(mb)
 		return io.ErrClosedPipe
+	}
+
+	// Zero-copy fast path when the complete ServerHello arrives in the first single buffer.
+	if len(w.probeBuf) == 0 && len(mb) == 1 && mb[0].Len() > 0 {
+		kind := classifyServerHello(mb[0].Bytes())
+		if kind == shTLS13 {
+			if !w.decided.CompareAndSwap(false, true) {
+				buf.ReleaseMulti(mb)
+				return io.ErrClosedPipe
+			}
+			w.stopTimer()
+			_ = w.clientConn.SetDeadline(time.Time{})
+			if err := w.rawWriter.WriteMultiBuffer(mb); err != nil {
+				w.cancel()
+				return err
+			}
+			w.confirmSpliced()
+			return nil
+		}
 	}
 
 	for _, b := range mb {
@@ -1834,10 +1990,7 @@ func (w *spliceGateWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 			w.cancel()
 			return err
 		}
-		w.confirmed.Store(true)
-		xrayerrors.LogInfo(context.Background(), "REALITY ECH-Splice: spliced ", w.clientConn.RemoteAddr(), " -> ", w.dest, " (TLS 1.3 confirmed)")
-		// Flipped synchronously on responseDone goroutine before CopyRawConnIfExist's next iteration.
-		w.inbound.CanSpliceCopy = 1
+		w.confirmSpliced()
 		return nil
 	case shHRR:
 		w.probeBuf = nil
@@ -1941,6 +2094,34 @@ func (c *PrefixConn) Read(p []byte) (int, error) {
 	}
 	c.mu.Unlock()
 	return c.Conn.Read(p)
+}
+
+func (c *PrefixConn) WriteTo(w io.Writer) (int64, error) {
+	var total int64
+	if !c.prefixDone.Load() {
+		c.mu.Lock()
+		var pending []byte
+		if c.off < len(c.prefix) {
+			pending = c.prefix[c.off:]
+		}
+		c.prefix = nil
+		c.off = 0
+		c.prefixDone.Store(true)
+		c.mu.Unlock()
+		if len(pending) > 0 {
+			n, err := writeAll(w, pending)
+			total += int64(n)
+			if err != nil {
+				return total, err
+			}
+		}
+	}
+	n, err := io.Copy(w, c.Conn)
+	return total + n, err
+}
+
+func (c *PrefixConn) ReadFrom(r io.Reader) (int64, error) {
+	return io.Copy(c.Conn, r)
 }
 
 func (c *PrefixConn) CloseWrite() error {

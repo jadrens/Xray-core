@@ -94,14 +94,25 @@ type PacketWriter struct {
 
 func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	defer buf.ReleaseMulti(mb)
+	const maxPackedLen = buf.Size - 21
 	mb2Write := make(buf.MultiBuffer, 0, len(mb))
+	var eb *buf.Buffer
 	for _, b := range mb {
 		length := b.Len()
 		if length == 0 || length+666 > buf.Size {
 			continue
 		}
 
-		eb := buf.New()
+		// Estimate max XUDP header bytes (New ~275B / Keep ~270B) and flush eb before overflowing maxPackedLen.
+		if eb != nil && eb.Len()+275+int32(length) > maxPackedLen {
+			mb2Write = append(mb2Write, eb)
+			eb = nil
+		}
+		if eb == nil {
+			eb = buf.New()
+		}
+
+		startPos := eb.Len()
 		eb.Write([]byte{0, 0, 0, 0}) // Meta data length; Mux Session ID
 		if w.Dest.Network == net.Network_UDP {
 			eb.WriteByte(1) // New
@@ -120,13 +131,14 @@ func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 				AddrParser.WriteAddressPort(eb, b.UDP.Address, b.UDP.Port)
 			}
 		}
-		l := eb.Len() - 2
-		eb.SetByte(0, byte(l>>8))
-		eb.SetByte(1, byte(l))
+		l := eb.Len() - startPos - 2
+		eb.SetByte(startPos, byte(l>>8))
+		eb.SetByte(startPos+1, byte(l))
 		eb.WriteByte(byte(length >> 8))
 		eb.WriteByte(byte(length))
 		eb.Write(b.Bytes())
-
+	}
+	if eb != nil && eb.Len() > 0 {
 		mb2Write = append(mb2Write, eb)
 	}
 	if mb2Write.IsEmpty() {

@@ -107,25 +107,38 @@ type MultiLengthPacketWriter struct {
 
 func (w *MultiLengthPacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	defer buf.ReleaseMulti(mb)
+	const maxPackedLen = buf.Size - 21
 	mb2Write := make(buf.MultiBuffer, 0, len(mb)+1)
+	var eb *buf.Buffer
 	for _, b := range mb {
 		length := b.Len()
 		if length == 0 || length+2 > buf.Size {
 			continue
 		}
-		eb := buf.New()
+		if eb != nil && eb.Len()+2+length > maxPackedLen {
+			mb2Write = append(mb2Write, eb)
+			eb = nil
+		}
+		if eb == nil {
+			eb = buf.New()
+		}
 		if err := eb.WriteByte(byte(length >> 8)); err != nil {
 			eb.Release()
+			eb = nil
 			continue
 		}
 		if err := eb.WriteByte(byte(length)); err != nil {
 			eb.Release()
+			eb = nil
 			continue
 		}
 		if _, err := eb.Write(b.Bytes()); err != nil {
 			eb.Release()
+			eb = nil
 			continue
 		}
+	}
+	if eb != nil && eb.Len() > 0 {
 		mb2Write = append(mb2Write, eb)
 	}
 	if mb2Write.IsEmpty() {
@@ -194,6 +207,8 @@ func (r *LengthPacketReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 		length -= size
 		b := buf.New()
 		if _, err := b.ReadFullFrom(r.Reader, size); err != nil {
+			b.Release()
+			buf.ReleaseMulti(mb)
 			return nil, errors.New("failed to read packet payload").Base(err)
 		}
 		mb = append(mb, b)

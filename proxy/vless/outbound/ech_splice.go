@@ -3,9 +3,12 @@ package outbound
 import (
 	"context"
 	"crypto/ecdh"
+	"crypto/sha256"
 	goerrors "errors"
 	"io"
+	stdnet "net"
 	"net/netip"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -32,10 +35,11 @@ import (
 
 const (
 	clientNonTLS13TTL        = 10 * time.Minute
-	clientSkipSpliceTTL      = 30 * time.Second
+	clientSkipSpliceBaseTTL  = 30 * time.Second
+	clientSkipSpliceMaxTTL   = 10 * time.Minute
 	clientNonTLS13MaxEntries = 4096
 	clientMaxFirstWriteBytes = 16384 + 5
-	clientFirstWriteTimeout  = 500 * time.Millisecond
+	clientFirstWriteTimeout  = 200 * time.Millisecond
 	clientSpliceWriteTimeout = 6 * time.Second
 	clientSpliceProbeTimeout = 10 * time.Second
 
@@ -45,21 +49,38 @@ const (
 	echBreakerMaxOpen   = 5 * time.Minute
 )
 
+func isKnownNonTLSPort(port net.Port) bool {
+	switch port {
+	case 21, 22, 23, 25, 80, 110, 143, 587, 3306, 5432, 6379, 11211, 27017:
+		return true
+	default:
+		return false
+	}
+}
+
 type clientNonTLS13Key struct {
 	addr string
 	port uint16
 }
 
+type clientCacheEntry struct {
+	expUnix int64
+	backoff time.Duration
+}
+
 type clientNonTLS13Cache struct {
+	count   atomic.Int32
 	mu      sync.RWMutex
 	ttl     time.Duration
-	entries map[clientNonTLS13Key]time.Time
+	maxTTL  time.Duration
+	entries map[clientNonTLS13Key]clientCacheEntry
 }
 
 func newClientNonTLS13Cache(ttl time.Duration) *clientNonTLS13Cache {
 	return &clientNonTLS13Cache{
 		ttl:     ttl,
-		entries: make(map[clientNonTLS13Key]time.Time),
+		maxTTL:  clientSkipSpliceMaxTTL,
+		entries: make(map[clientNonTLS13Key]clientCacheEntry),
 	}
 }
 
@@ -76,20 +97,23 @@ func makeClientNonTLS13Key(dest net.Destination) clientNonTLS13Key {
 }
 
 func (c *clientNonTLS13Cache) has(dest net.Destination, now time.Time) bool {
-	if c == nil || !dest.IsValid() || dest.Address == nil {
+	if c == nil || c.count.Load() == 0 || !dest.IsValid() || dest.Address == nil {
 		return false
 	}
 	key := makeClientNonTLS13Key(dest)
+	nowNano := now.UnixNano()
 	c.mu.RLock()
-	exp, ok := c.entries[key]
+	ent, ok := c.entries[key]
 	c.mu.RUnlock()
 	if !ok {
 		return false
 	}
-	if !now.Before(exp) {
+	if nowNano >= ent.expUnix {
+		// Keep previous backoff duration in entry if below max? Or remove expired entry cleanly.
 		c.mu.Lock()
-		if curExp, stillOK := c.entries[key]; stillOK && !now.Before(curExp) {
+		if curEnt, stillOK := c.entries[key]; stillOK && nowNano >= curEnt.expUnix {
 			delete(c.entries, key)
+			c.count.Store(int32(len(c.entries)))
 		}
 		c.mu.Unlock()
 		return false
@@ -98,15 +122,24 @@ func (c *clientNonTLS13Cache) has(dest net.Destination, now time.Time) bool {
 }
 
 func (c *clientNonTLS13Cache) mark(dest net.Destination, now time.Time) {
+	c.markWithBackoff(dest, now, false)
+}
+
+func (c *clientNonTLS13Cache) markBackoff(dest net.Destination, now time.Time) {
+	c.markWithBackoff(dest, now, true)
+}
+
+func (c *clientNonTLS13Cache) markWithBackoff(dest net.Destination, now time.Time, useBackoff bool) {
 	if c == nil || !dest.IsValid() || dest.Address == nil {
 		return
 	}
 	key := makeClientNonTLS13Key(dest)
+	nowNano := now.UnixNano()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if len(c.entries) >= clientNonTLS13MaxEntries {
-		for k, exp := range c.entries {
-			if !now.Before(exp) {
+		for k, ent := range c.entries {
+			if nowNano >= ent.expUnix {
 				delete(c.entries, k)
 			}
 		}
@@ -123,7 +156,32 @@ func (c *clientNonTLS13Cache) mark(dest net.Destination, now time.Time) {
 	if ttl <= 0 {
 		ttl = clientNonTLS13TTL
 	}
-	c.entries[key] = now.Add(ttl)
+	if useBackoff {
+		if prev, ok := c.entries[key]; ok && prev.backoff > 0 {
+			ttl = prev.backoff * 2
+		}
+		if c.maxTTL > 0 && ttl > c.maxTTL {
+			ttl = c.maxTTL
+		}
+	}
+	c.entries[key] = clientCacheEntry{
+		expUnix: nowNano + ttl.Nanoseconds(),
+		backoff: ttl,
+	}
+	c.count.Store(int32(len(c.entries)))
+}
+
+func (c *clientNonTLS13Cache) clear(dest net.Destination) {
+	if c == nil || c.count.Load() == 0 || !dest.IsValid() || dest.Address == nil {
+		return
+	}
+	key := makeClientNonTLS13Key(dest)
+	c.mu.Lock()
+	if _, ok := c.entries[key]; ok {
+		delete(c.entries, key)
+		c.count.Store(int32(len(c.entries)))
+	}
+	c.mu.Unlock()
 }
 
 type echCircuitBreaker struct {
@@ -336,12 +394,14 @@ func (w *postSHInspectWriter) checkTeardown(now time.Time) {
 }
 
 type echSpliceClientState struct {
-	serverPub  *ecdh.PublicKey
-	secret     string
-	coverSNI   string
-	nonTLS13   *clientNonTLS13Cache
-	skipSplice *clientNonTLS13Cache
-	cb         *echCircuitBreaker
+	serverPub      *ecdh.PublicKey
+	serverPubBytes [32]byte
+	salt           [32]byte
+	secret         string
+	coverSNI       string
+	nonTLS13       *clientNonTLS13Cache
+	skipSplice     *clientNonTLS13Cache
+	cb             *echCircuitBreaker
 }
 
 func newECHSpliceClientState(streamSettings *internet.MemoryStreamConfig, hasEncryption bool) *echSpliceClientState {
@@ -365,14 +425,17 @@ func newECHSpliceClientState(streamSettings *internet.MemoryStreamConfig, hasEnc
 	if err != nil {
 		return nil
 	}
-	return &echSpliceClientState{
+	st := &echSpliceClientState{
 		serverPub:  serverPub,
+		salt:       sha256.Sum256([]byte("xray-reality-ech-splice-v2:" + realityCfg.SpliceSecret)),
 		secret:     realityCfg.SpliceSecret,
 		coverSNI:   realityCfg.ServerName,
 		nonTLS13:   newClientNonTLS13Cache(clientNonTLS13TTL),
-		skipSplice: newClientNonTLS13Cache(clientSkipSpliceTTL),
+		skipSplice: newClientNonTLS13Cache(clientSkipSpliceBaseTTL),
 		cb:         newECHCircuitBreaker(),
 	}
+	copy(st.serverPubBytes[:], serverPub.Bytes())
+	return st
 }
 
 func resolveClientECHTarget(instance *core.Instance, target net.Destination) (net.Destination, reality.SpliceTarget, bool, bool, string) {
@@ -423,8 +486,7 @@ func bytesToMultiBuffer(data []byte) buf.MultiBuffer {
 	var mb buf.MultiBuffer
 	for len(data) > 0 {
 		b := buf.New()
-		n := copy(b.Extend(buf.Size), data)
-		b.Resize(0, int32(n))
+		n, _ := b.Write(data)
 		mb = append(mb, b)
 		data = data[n:]
 	}
@@ -438,16 +500,13 @@ type prefixMultiBufferReader struct {
 	eof    bool
 }
 
+// newPrefixMultiBufferReader takes ownership of prefix.
 func newPrefixMultiBufferReader(prefix []byte, reader buf.Reader, eof bool) buf.Reader {
 	if len(prefix) == 0 && !eof {
 		return reader
 	}
-	var cp []byte
-	if len(prefix) > 0 {
-		cp = append([]byte(nil), prefix...)
-	}
 	return &prefixMultiBufferReader{
-		prefix: cp,
+		prefix: prefix,
 		reader: reader,
 		eof:    eof,
 	}
@@ -526,6 +585,10 @@ func (h *Handler) tryProcessECHSplice(
 		ob.Target = resolvedDest
 	}
 
+	if isKnownNonTLSPort(resolvedDest.Port) {
+		return false, nil, false, false, nil
+	}
+
 	now := time.Now()
 	if h.echSplice.cb.isOpen(now) || h.echSplice.skipSplice.has(resolvedDest, now) {
 		return false, nil, false, false, nil
@@ -543,6 +606,7 @@ func (h *Handler) tryProcessECHSplice(
 	var hitEOF bool
 	var verdict reality.FirstWriteVerdict
 	var recLen int
+	var parsedCH *reality.ParsedClientHello
 
 	for len(firstBuf) < clientMaxFirstWriteBytes {
 		mb, rerr := timeoutReader.ReadMultiBufferTimeout(clientFirstWriteTimeout)
@@ -563,7 +627,8 @@ func (h *Handler) tryProcessECHSplice(
 				hitEOF = true
 			} else if len(firstBuf) == 0 {
 				if cause == buf.ErrReadTimeout {
-					// Server-speaks-first timeout -> fallback immediately without another 500ms wait.
+					// Server-speaks-first timeout -> skip future waits with backoff and fallback immediately.
+					h.echSplice.skipSplice.markBackoff(resolvedDest, time.Now())
 					return false, nil, false, true, nil
 				}
 				return true, nil, false, false, rerr
@@ -572,7 +637,7 @@ func (h *Handler) tryProcessECHSplice(
 			}
 		}
 
-		verdict, recLen, _ = reality.InspectClientFirstWrite(firstBuf)
+		verdict, recLen, parsedCH, _ = reality.InspectClientFirstWriteParsed(firstBuf)
 		if verdict != reality.FirstWriteNeedMore || hitEOF {
 			break
 		}
@@ -583,8 +648,11 @@ func (h *Handler) tryProcessECHSplice(
 		// proceed with ECH-Splice below
 	case reality.FirstWriteTLSNon13:
 		return false, newPrefixMultiBufferReader(firstBuf, link.Reader, hitEOF), true, false, nil
+	case reality.FirstWriteNonTLS:
+		h.echSplice.skipSplice.markBackoff(resolvedDest, time.Now())
+		return false, newPrefixMultiBufferReader(firstBuf, link.Reader, hitEOF), false, false, nil
 	default:
-		// FirstWriteNonTLS, FirstWriteBypassTLS13 (PSK/early_data), or oversized incomplete ClientHello.
+		// FirstWriteBypassTLS13 (PSK/early_data), or oversized incomplete ClientHello.
 		return false, newPrefixMultiBufferReader(firstBuf, link.Reader, hitEOF), false, false, nil
 	}
 
@@ -592,12 +660,12 @@ func (h *Handler) tryProcessECHSplice(
 		return false, newPrefixMultiBufferReader(firstBuf, link.Reader, hitEOF), false, false, nil
 	}
 
-	origCH := firstBuf[:recLen]
 	trailing := firstBuf[recLen:]
-	maskedCH, mErr := reality.MaskECHClientHello(
-		origCH,
+	maskedCH, mErr := reality.MaskECHClientHelloParsed(
+		parsedCH,
 		h.echSplice.serverPub,
-		h.echSplice.secret,
+		h.echSplice.serverPubBytes[:],
+		h.echSplice.salt,
 		h.echSplice.coverSNI,
 		spliceTarget,
 		time.Now(),
@@ -611,37 +679,30 @@ func (h *Handler) tryProcessECHSplice(
 		return true, nil, false, false, dErr
 	}
 
-	probeCtx, probeCancel := context.WithTimeout(ctx, clientSpliceProbeTimeout)
-	stopProbeCancel := context.AfterFunc(probeCtx, func() {
+	stopProbeCancel := context.AfterFunc(ctx, func() {
 		_ = rawConn.Close()
 	})
 
 	_ = rawConn.SetWriteDeadline(time.Now().Add(clientSpliceWriteTimeout))
-	if wErr := writeAllBytes(rawConn, maskedCH); wErr != nil {
+	var wErr error
+	if len(trailing) > 0 {
+		bufs := stdnet.Buffers{maskedCH, trailing}
+		_, wErr = bufs.WriteTo(rawConn)
+	} else {
+		wErr = writeAllBytes(rawConn, maskedCH)
+	}
+	if wErr != nil {
 		stopProbeCancel()
-		probeCancel()
 		_ = rawConn.Close()
 		if ctx.Err() != nil {
 			return true, nil, false, false, ctx.Err()
 		}
 		return false, newPrefixMultiBufferReader(firstBuf, link.Reader, hitEOF), false, false, nil
 	}
-	if len(trailing) > 0 {
-		if wErr := writeAllBytes(rawConn, trailing); wErr != nil {
-			stopProbeCancel()
-			probeCancel()
-			_ = rawConn.Close()
-			if ctx.Err() != nil {
-				return true, nil, false, false, ctx.Err()
-			}
-			return false, newPrefixMultiBufferReader(firstBuf, link.Reader, hitEOF), false, false, nil
-		}
-	}
 	_ = rawConn.SetWriteDeadline(time.Time{})
 
 	shBytes, kind, shErr := reality.ReadSpliceServerHello(rawConn, clientSpliceProbeTimeout)
 	stopProbeCancel()
-	probeCancel()
 
 	switch kind {
 	case reality.SHTLS13:
@@ -649,6 +710,7 @@ func (h *Handler) tryProcessECHSplice(
 			_ = rawConn.Close()
 			return true, nil, false, false, ctx.Err()
 		}
+		h.echSplice.skipSplice.clear(resolvedDest)
 		// Spliced TLS 1.3 confirmed!
 	case reality.SHHRR, reality.SHAlert:
 		_ = rawConn.Close()
@@ -669,7 +731,7 @@ func (h *Handler) tryProcessECHSplice(
 			return true, nil, false, false, ctx.Err()
 		}
 		if len(shBytes) == 0 && (errors.Cause(shErr) == io.EOF || goerrors.Is(shErr, io.EOF)) {
-			h.echSplice.skipSplice.mark(resolvedDest, time.Now())
+			h.echSplice.skipSplice.markBackoff(resolvedDest, time.Now())
 		}
 		return false, newPrefixMultiBufferReader(firstBuf, link.Reader, hitEOF), false, false, nil
 	}
@@ -725,6 +787,63 @@ func (h *Handler) tryProcessECHSplice(
 	}
 	uplink := func() error {
 		defer timer.SetTimeout(sessionPolicy.Timeouts.DownlinkOnly)
+		if (runtime.GOOS == "linux" || runtime.GOOS == "android") && !hitEOF && proxy.IsRAWTransportWithoutSecurity(rawConn) {
+			inbound := session.InboundFromContext(ctx)
+			if inbound != nil && inbound.Conn != nil && inbound.CanSpliceCopy != 3 {
+				if hb, ok := uplinkReader.(interface{ HasBuffered() bool }); ok {
+					clientRaw, clientReadCounter, _ := proxy.UnwrapRawConn(inbound.Conn)
+					targetRaw, _, targetWriteCounter := proxy.UnwrapRawConn(rawConn)
+					if _, clientOK := clientRaw.(*stdnet.TCPConn); clientOK {
+						if targetTCP, targetOK := targetRaw.(*stdnet.TCPConn); targetOK {
+							for {
+								if uplinkWriter.tracker.settled && !hb.HasBuffered() {
+									errors.LogDebug(ctx, "client ECH-Splice uplink splice")
+									timer.SetTimeout(24 * time.Hour)
+									if inbound.Timer != nil {
+										inbound.Timer.SetTimeout(24 * time.Hour)
+									}
+									w, serr := targetTCP.ReadFrom(clientRaw)
+									if clientReadCounter != nil {
+										clientReadCounter.Add(w)
+									}
+									if targetWriteCounter != nil {
+										targetWriteCounter.Add(w)
+									}
+									if serr != nil && errors.Cause(serr) != io.EOF {
+										if downlinkDone.Load() && goerrors.Is(errors.Cause(serr), io.ErrClosedPipe) {
+											return nil
+										}
+										return errors.New("failed to transfer spliced uplink").Base(serr)
+									}
+									_ = targetTCP.CloseWrite()
+									return nil
+								}
+								mb, rerr := uplinkReader.ReadMultiBuffer()
+								if !mb.IsEmpty() {
+									timer.Update()
+									if werr := uplinkWriter.WriteMultiBuffer(mb); werr != nil {
+										if downlinkDone.Load() && goerrors.Is(errors.Cause(werr), io.ErrClosedPipe) {
+											return nil
+										}
+										return errors.New("failed to transfer spliced uplink").Base(werr)
+									}
+								}
+								if rerr != nil {
+									if errors.Cause(rerr) == io.EOF {
+										_ = targetTCP.CloseWrite()
+										return nil
+									}
+									if downlinkDone.Load() && goerrors.Is(errors.Cause(rerr), io.ErrClosedPipe) {
+										return nil
+									}
+									return errors.New("failed to transfer spliced uplink").Base(rerr)
+								}
+							}
+						}
+					}
+				}
+			}
+		}
 		if err := buf.Copy(uplinkReader, uplinkWriter, buf.UpdateActivity(timer)); err != nil {
 			if downlinkDone.Load() && goerrors.Is(errors.Cause(err), io.ErrClosedPipe) {
 				return nil

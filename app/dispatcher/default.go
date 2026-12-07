@@ -80,6 +80,19 @@ func (r *cachedReader) ReadMultiBufferTimeout(timeout time.Duration) (buf.MultiB
 	return r.reader.ReadMultiBufferTimeout(timeout)
 }
 
+func (r *cachedReader) HasBuffered() bool {
+	r.Lock()
+	has := r.cache != nil && !r.cache.IsEmpty()
+	r.Unlock()
+	if has {
+		return true
+	}
+	if hb, ok := r.reader.(interface{ HasBuffered() bool }); ok {
+		return hb.HasBuffered()
+	}
+	return false
+}
+
 func (r *cachedReader) Interrupt() {
 	r.Lock()
 	if r.cache != nil {

@@ -5,6 +5,7 @@ import (
 	"io"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/common"
@@ -163,6 +164,7 @@ type Session struct {
 	ID           uint16
 	transferType protocol.TransferType
 	closed       bool
+	closedAtomic atomic.Bool
 	done         *done.Instance
 	XUDP         *XUDP
 }
@@ -178,6 +180,7 @@ func (s *Session) Close(locked bool) error {
 		return nil
 	}
 	s.closed = true
+	s.closedAtomic.Store(true)
 	if s.done != nil {
 		s.done.Close()
 	}
