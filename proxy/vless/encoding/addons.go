@@ -76,6 +76,7 @@ func EncodeBodyAddons(writer buf.Writer, request *protocol.RequestHeader, reques
 				LongMin: seed.LongMin, LongMax: seed.LongMax,
 				DelayMinMs: seed.DelayMinMs, DelayMaxMs: seed.DelayMaxMs,
 				IntervalMs: seed.IntervalMs, Packets: seed.Packets,
+				Scheme: seed.Scheme,
 			})
 		}
 		return vision

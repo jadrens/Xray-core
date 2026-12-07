@@ -405,6 +405,7 @@ func (w *VisionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	}
 
 	seedFrames := 0
+	separateWrites := false
 	if *isPadding {
 		if len(mb) == 1 && mb[0] == nil {
 			mb[0] = w.pad(nil, CommandPaddingContinue, true, &seedFrames) // Hide the VLESS header.
@@ -416,36 +417,49 @@ func (w *VisionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 			}
 			canDirect := w.trafficState.EnableXtls && !mb.IsEmpty() && w.records.atCiphertextBoundary()
 			isComplete := !w.trafficState.EnableXtls && IsCompleteRecord(mb)
-			mb = ReshapeMultiBuffer(w.ctx, mb)
 			longPadding := w.trafficState.IsTLS
-			for i, b := range mb {
-				if canDirect || (isComplete && w.trafficState.IsTLS && b.Len() >= 6 && bytes.Equal(TlsApplicationDataStart, b.BytesTo(3))) {
-					var command byte = CommandPaddingContinue
-					if i == len(mb)-1 {
-						command = CommandPaddingEnd
-						if canDirect {
-							command = CommandPaddingDirect
-							*switchToDirectCopy = true
+			var finalCmd byte = CommandPaddingContinue
+			if canDirect {
+				finalCmd = CommandPaddingDirect
+			} else if (isComplete && w.trafficState.IsTLS && mb[0].Len() >= 6 && bytes.Equal(TlsApplicationDataStart, mb[0].BytesTo(3))) ||
+				(!w.trafficState.IsTLS12orAbove && w.trafficState.NumberOfPacketToFilter <= 1) {
+				finalCmd = CommandPaddingEnd
+			}
+			if shapedMB, count, handled := w.shapeMultiBuffer(mb, isPadding, switchToDirectCopy, longPadding, finalCmd); handled {
+				mb = shapedMB
+				seedFrames = count
+				separateWrites = true
+			} else {
+				mb = ReshapeMultiBuffer(w.ctx, mb)
+				for i, b := range mb {
+					if canDirect || (isComplete && w.trafficState.IsTLS && b.Len() >= 6 && bytes.Equal(TlsApplicationDataStart, b.BytesTo(3))) {
+						var command byte = CommandPaddingContinue
+						if i == len(mb)-1 {
+							command = CommandPaddingEnd
+							if canDirect {
+								command = CommandPaddingDirect
+								*switchToDirectCopy = true
+							}
 						}
+						mb[i] = w.pad(b, command, true, &seedFrames)
+						*isPadding = false // padding going to end
+						longPadding = false
+						continue
+					} else if !w.trafficState.IsTLS12orAbove && w.trafficState.NumberOfPacketToFilter <= 1 { // For compatibility with earlier vision receiver, we finish padding 1 packet early
+						*isPadding = false
+						mb[i] = w.pad(b, CommandPaddingEnd, longPadding, &seedFrames)
+						break
 					}
-					mb[i] = w.pad(b, command, true, &seedFrames)
-					*isPadding = false // padding going to end
-					longPadding = false
-					continue
-				} else if !w.trafficState.IsTLS12orAbove && w.trafficState.NumberOfPacketToFilter <= 1 { // For compatibility with earlier vision receiver, we finish padding 1 packet early
-					*isPadding = false
-					mb[i] = w.pad(b, CommandPaddingEnd, longPadding, &seedFrames)
-					break
+					var command byte = CommandPaddingContinue
+					if i == len(mb)-1 && !*isPadding {
+						command = CommandPaddingEnd
+					}
+					mb[i] = w.pad(b, command, longPadding, &seedFrames)
 				}
-				var command byte = CommandPaddingContinue
-				if i == len(mb)-1 && !*isPadding {
-					command = CommandPaddingEnd
-				}
-				mb[i] = w.pad(b, command, longPadding, &seedFrames)
 			}
 		}
 	}
-	if err := w.writeFrames(mb, seedFrames); err != nil {
+	if err := w.writeFramesSeparated(mb, seedFrames, separateWrites); err != nil {
 		return err
 	}
 	if spliceReadyInbound != nil && spliceReadyInbound.CanSpliceCopy == 2 {

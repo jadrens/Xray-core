@@ -40,4 +40,5 @@ message VisionSeedConfig {
   uint32 delay_max_ms = 6;
   uint32 interval_ms = 7;
   uint32 packets = 8;
+  repeated string scheme = 9;
 }

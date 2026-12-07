@@ -119,6 +119,12 @@ func TestVLessVisionSeedValidation(t *testing.T) {
 		{"interval bound", vless.XRV, `{"intervalMs":101,"packets":8}`},
 		{"packet lower bound", vless.XRV, `{"packets":0}`},
 		{"packet upper bound", vless.XRV, `{"packets":65}`},
+		{"scheme empty rule", vless.XRV, `{"scheme":["bad"]}`},
+		{"scheme small range", vless.XRV, `{"scheme":["1=10-30"]}`},
+		{"scheme large range", vless.XRV, `{"scheme":["1=100-4097"]}`},
+		{"scheme invalid stop", vless.XRV, `{"scheme":["stop=0","1=50-80"]}`},
+		{"scheme packet 0 c", vless.XRV, `{"scheme":["0=c"]}`},
+		{"scheme too many items", vless.XRV, `{"scheme":["1=30-40,30-40,30-40,30-40,30-40,30-40,30-40,30-40,30-40"]}`},
 	}
 	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {
@@ -132,5 +138,36 @@ func TestVLessVisionSeedValidation(t *testing.T) {
 				t.Fatalf("expected visionSeed validation error, got %v", err)
 			}
 		})
+	}
+}
+
+func TestVLessVisionSchemeJSONRoundtrip(t *testing.T) {
+	u := uuid.New()
+	id := u.String()
+	input := fmt.Sprintf(`{"address":"127.0.0.1","port":443,"id":%q,"flow":"xtls-rprx-vision","encryption":"none","visionSeed":{"scheme":["stop=6","0=70-95","1=180-320,850-1050,c,70-110"]}}`, id)
+	var config conf.VLessOutboundConfig
+	if err := json.Unmarshal([]byte(input), &config); err != nil {
+		t.Fatal(err)
+	}
+	built, err := config.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	typed := built.(*outbound.Config).Vnext.User.Account
+	msg, err := typed.GetInstance()
+	if err != nil {
+		t.Fatal(err)
+	}
+	acct := msg.(*vless.Account)
+	if len(acct.VisionSeed.Scheme) != 3 || acct.VisionSeed.Packets != 0 {
+		t.Fatalf("unexpected visionSeed: %v", acct.VisionSeed)
+	}
+	mem, err := acct.AsAccount()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := mem.(*vless.MemoryAccount).ToProto().(*vless.Account)
+	if !proto.Equal(rt.VisionSeed, acct.VisionSeed) {
+		t.Fatalf("roundtrip mismatch: %v vs %v", rt.VisionSeed, acct.VisionSeed)
 	}
 }

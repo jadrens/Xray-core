@@ -202,6 +202,7 @@ type VisionSeedConfig struct {
 	DelayMaxMs    uint32                 `protobuf:"varint,6,opt,name=delay_max_ms,json=delayMaxMs,proto3" json:"delay_max_ms,omitempty"`
 	IntervalMs    uint32                 `protobuf:"varint,7,opt,name=interval_ms,json=intervalMs,proto3" json:"interval_ms,omitempty"`
 	Packets       uint32                 `protobuf:"varint,8,opt,name=packets,proto3" json:"packets,omitempty"`
+	Scheme        []string               `protobuf:"bytes,9,rep,name=scheme,proto3" json:"scheme,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -292,6 +293,13 @@ func (x *VisionSeedConfig) GetPackets() uint32 {
 	return 0
 }
 
+func (x *VisionSeedConfig) GetScheme() []string {
+	if x != nil {
+		return x.Scheme
+	}
+	return nil
+}
+
 var File_proxy_vless_account_proto protoreflect.FileDescriptor
 
 const file_proxy_vless_account_proto_rawDesc = "" +
@@ -314,7 +322,7 @@ const file_proxy_vless_account_proto_rawDesc = "" +
 	"\btestseed\x18\t \x03(\rR\btestseed\x12C\n" +
 	"\vvision_seed\x18\n" +
 	" \x01(\v2\".xray.proxy.vless.VisionSeedConfigR\n" +
-	"visionSeed\"\x89\x02\n" +
+	"visionSeed\"\xa1\x02\n" +
 	"\x10VisionSeedConfig\x12\x1f\n" +
 	"\vregular_min\x18\x01 \x01(\rR\n" +
 	"regularMin\x12\x1f\n" +
@@ -328,7 +336,8 @@ const file_proxy_vless_account_proto_rawDesc = "" +
 	"delayMaxMs\x12\x1f\n" +
 	"\vinterval_ms\x18\a \x01(\rR\n" +
 	"intervalMs\x12\x18\n" +
-	"\apackets\x18\b \x01(\rR\apacketsBR\n" +
+	"\apackets\x18\b \x01(\rR\apackets\x12\x16\n" +
+	"\x06scheme\x18\t \x03(\tR\x06schemeBR\n" +
 	"\x14com.xray.proxy.vlessP\x01Z%github.com/xtls/xray-core/proxy/vless\xaa\x02\x10Xray.Proxy.Vlessb\x06proto3"
 
 var (

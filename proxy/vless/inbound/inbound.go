@@ -612,6 +612,11 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 	}
 	clientWriter := encoding.EncodeBodyAddons(bufferWriter, request, requestAddons, trafficState, false, ctx, connection, nil)
 	bufferWriter.SetFlushNext()
+	if vw, ok := clientWriter.(*proxy.VisionWriter); ok {
+		if err := vw.WritePreface(); err != nil {
+			return err
+		}
+	}
 
 	if request.Command == protocol.RequestCommandRvs {
 		r, err := h.GetReverse(account)

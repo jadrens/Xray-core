@@ -31,14 +31,15 @@ type VLessInboundFallback struct {
 }
 
 type VLessVisionSeedConfig struct {
-	RegularMin uint32 `json:"regularMin"`
-	RegularMax uint32 `json:"regularMax"`
-	LongMin    uint32 `json:"longMin"`
-	LongMax    uint32 `json:"longMax"`
-	DelayMinMs uint32 `json:"delayMinMs"`
-	DelayMaxMs uint32 `json:"delayMaxMs"`
-	IntervalMs uint32 `json:"intervalMs"`
-	Packets    uint32 `json:"packets"`
+	RegularMin uint32   `json:"regularMin"`
+	RegularMax uint32   `json:"regularMax"`
+	LongMin    uint32   `json:"longMin"`
+	LongMax    uint32   `json:"longMax"`
+	DelayMinMs uint32   `json:"delayMinMs"`
+	DelayMaxMs uint32   `json:"delayMaxMs"`
+	IntervalMs uint32   `json:"intervalMs"`
+	Packets    uint32   `json:"packets"`
+	Scheme     []string `json:"scheme"`
 }
 
 func (c *VLessVisionSeedConfig) build() *vless.VisionSeedConfig {
@@ -54,6 +55,7 @@ func (c *VLessVisionSeedConfig) build() *vless.VisionSeedConfig {
 		DelayMaxMs: c.DelayMaxMs,
 		IntervalMs: c.IntervalMs,
 		Packets:    c.Packets,
+		Scheme:     append([]string(nil), c.Scheme...),
 	}
 }
 
