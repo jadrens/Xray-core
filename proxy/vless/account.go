@@ -10,6 +10,9 @@ import (
 
 // AsAccount implements protocol.Account.AsAccount().
 func (a *Account) AsAccount() (protocol.Account, error) {
+	if err := a.VisionSeed.Validate(a.Flow); err != nil {
+		return nil, err
+	}
 	id, err := uuid.ParseString(a.Id)
 	if err != nil {
 		return nil, errors.New("failed to parse ID").Base(err)
@@ -24,6 +27,7 @@ func (a *Account) AsAccount() (protocol.Account, error) {
 		Reverse:    a.Reverse,
 		Testpre:    a.Testpre,
 		Testseed:   a.Testseed,
+		VisionSeed: a.VisionSeed,
 	}, nil
 }
 
@@ -41,8 +45,9 @@ type MemoryAccount struct {
 
 	Reverse *Reverse
 
-	Testpre  uint32
-	Testseed []uint32
+	Testpre    uint32
+	Testseed   []uint32
+	VisionSeed *VisionSeedConfig
 }
 
 // Equals implements protocol.Account.Equals().
@@ -65,5 +70,26 @@ func (a *MemoryAccount) ToProto() proto.Message {
 		Reverse:    a.Reverse,
 		Testpre:    a.Testpre,
 		Testseed:   a.Testseed,
+		VisionSeed: a.VisionSeed,
 	}
+}
+
+// Validate checks settings before resolving them into a Vision writer.
+func (c *VisionSeedConfig) Validate(flow string) error {
+	if c == nil {
+		return nil
+	}
+	if flow != XRV && flow != XRV+"-udp443" {
+		return errors.New("VLESS visionSeed requires a Vision flow")
+	}
+	if c.RegularMin > c.RegularMax || c.LongMin > c.LongMax || c.RegularMax > 2048 || c.LongMax > 2048 {
+		return errors.New("VLESS visionSeed padding bounds must be ordered and within 0–2048 bytes")
+	}
+	if c.DelayMinMs > c.DelayMaxMs || c.DelayMaxMs > 100 || c.IntervalMs > 100 {
+		return errors.New("VLESS visionSeed delay bounds must be ordered, and delay and interval must be within 0–100ms")
+	}
+	if c.Packets < 1 || c.Packets > 64 {
+		return errors.New("VLESS visionSeed packets must be within 1–64")
+	}
+	return nil
 }
