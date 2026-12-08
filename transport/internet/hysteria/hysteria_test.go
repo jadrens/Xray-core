@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"io"
 	"net"
 	"runtime"
 	"testing"
@@ -12,7 +13,11 @@ import (
 
 	"github.com/apernet/quic-go"
 	"github.com/xtls/xray-core/common"
+	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol/tls/cert"
+	"github.com/xtls/xray-core/transport/internet"
+	"github.com/xtls/xray-core/transport/internet/stat"
+	xtls "github.com/xtls/xray-core/transport/internet/tls"
 )
 
 func TestDatagram(t *testing.T) {
@@ -162,4 +167,243 @@ func TestDatagram(t *testing.T) {
 	})
 
 	cancel()
+}
+
+func newTestServerStreamConfig(t *testing.T, auth string, enableZeroRtt bool) *internet.MemoryStreamConfig {
+	t.Helper()
+	generated, err := cert.Generate(nil, cert.DNSNames("localhost"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM, keyPEM := generated.ToPEM()
+	tlsCfg := &xtls.Config{
+		Certificate: []*xtls.Certificate{
+			{
+				Certificate: certPEM,
+				Key:         keyPEM,
+			},
+		},
+		EnableSessionResumption: true,
+	}
+	return &internet.MemoryStreamConfig{
+		ProtocolName: protocolName,
+		ProtocolSettings: &Config{
+			Auth:           auth,
+			UdpIdleTimeout: 60,
+			EnableZeroRtt:  enableZeroRtt,
+		},
+		SecurityType:     "tls",
+		SecuritySettings: tlsCfg,
+	}
+}
+
+func newTestClientStreamConfig(auth string, enableZeroRtt bool) *internet.MemoryStreamConfig {
+	return &internet.MemoryStreamConfig{
+		ProtocolName: protocolName,
+		ProtocolSettings: &Config{
+			Auth:           auth,
+			UdpIdleTimeout: 60,
+			EnableZeroRtt:  enableZeroRtt,
+		},
+		SecurityType: "tls",
+		SecuritySettings: &xtls.Config{
+			ServerName:              "localhost",
+			EnableSessionResumption: true,
+		},
+		QuicParams: &internet.QuicParams{
+			DisableChromeParrot: true,
+		},
+	}
+}
+
+func TestZeroRTT(t *testing.T) {
+	const authPass = "test-0rtt-secret"
+
+	serverStreamCfg := newTestServerStreamConfig(t, authPass, true)
+	listener, err := Listen(context.Background(), xnet.ParseAddress("127.0.0.1"), 0, serverStreamCfg, func(conn stat.Connection) {
+		go func() {
+			defer conn.Close()
+			buf := make([]byte, 1024)
+			n, err := conn.Read(buf)
+			if err != nil {
+				return
+			}
+			_, _ = conn.Write(buf[:n])
+		}()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	udpAddr := listener.Addr().(*net.UDPAddr)
+	dest := xnet.UDPDestination(xnet.ParseAddress("127.0.0.1"), xnet.Port(udpAddr.Port))
+
+	t.Run("ZeroRTTReconnectAndStream", func(t *testing.T) {
+		clientStreamCfg := newTestClientStreamConfig(authPass, true)
+		clientTLS := xtls.ConfigFromStreamSettings(clientStreamCfg).GetTLSConfig(xtls.WithDestination(dest))
+		clientTLS.InsecureSkipVerify = true
+		c := &client{
+			lock:       make(chan struct{}, 1),
+			dest:       dest,
+			config:     clientStreamCfg.ProtocolSettings.(*Config),
+			tlsConfig:  clientTLS,
+			quicParams: clientStreamCfg.QuicParams,
+		}
+		defer func() {
+			if c.conn != nil {
+				c.close()
+			}
+		}()
+
+		// 1st connection: cold 1-RTT handshake, caches TLS 1.3 session ticket.
+		conn1, err := c.tcp(context.Background())
+		if err != nil {
+			t.Fatalf("cold dial failed: %v", err)
+		}
+		if _, err := conn1.Write([]byte("ping-1")); err != nil {
+			t.Fatalf("cold write failed: %v", err)
+		}
+		buf := make([]byte, 64)
+		n, err := conn1.Read(buf)
+		if err != nil && !errors.Is(err, io.EOF) {
+			t.Fatalf("cold read failed: %v", err)
+		}
+		if string(buf[:n]) != "ping-1" {
+			t.Fatalf("cold echo mismatch: got %q", string(buf[:n]))
+		}
+		_ = conn1.Close()
+
+		// Give NewSessionTicket a brief moment to arrive and be stored in ClientSessionCache.
+		time.Sleep(50 * time.Millisecond)
+
+		// Force close QUIC connection to trigger a reconnect.
+		c.close()
+
+		// 2nd connection: should use QUIC 0-RTT early data for both POST /auth and the TCP stream.
+		conn2, err := c.tcp(context.Background())
+		if err != nil {
+			t.Fatalf("0-RTT dial failed: %v", err)
+		}
+		if _, err := conn2.Write([]byte("ping-0rtt")); err != nil {
+			t.Fatalf("0-RTT write failed: %v", err)
+		}
+		n, err = conn2.Read(buf)
+		if err != nil && !errors.Is(err, io.EOF) {
+			t.Fatalf("0-RTT read failed: %v", err)
+		}
+		if string(buf[:n]) != "ping-0rtt" {
+			t.Fatalf("0-RTT echo mismatch: got %q", string(buf[:n]))
+		}
+		_ = conn2.Close()
+
+		// Wait for handshake completion so ConnectionState reflects final 0-RTT status.
+		<-c.conn.HandshakeComplete()
+		state := c.conn.ConnectionState()
+		if !state.TLS.DidResume {
+			t.Fatalf("expected TLS session resumption on reconnect, got DidResume=false")
+		}
+		if !state.Used0RTT {
+			t.Fatalf("expected QUIC Used0RTT=true on reconnect, got false")
+		}
+	})
+
+	t.Run("ZeroRTTWithChromeParrot", func(t *testing.T) {
+		clientStreamCfg := newTestClientStreamConfig(authPass, true)
+		clientStreamCfg.QuicParams.DisableChromeParrot = false
+		clientTLS := xtls.ConfigFromStreamSettings(clientStreamCfg).GetTLSConfig(xtls.WithDestination(dest))
+		clientTLS.InsecureSkipVerify = true
+		c := &client{
+			lock:       make(chan struct{}, 1),
+			dest:       dest,
+			config:     clientStreamCfg.ProtocolSettings.(*Config),
+			tlsConfig:  clientTLS,
+			quicParams: clientStreamCfg.QuicParams,
+		}
+		defer func() {
+			if c.conn != nil {
+				c.close()
+			}
+		}()
+
+		conn1, err := c.tcp(context.Background())
+		if err != nil {
+			t.Fatalf("cold dial (ChromeParrot) failed: %v", err)
+		}
+		if _, err := conn1.Write([]byte("cp-1")); err != nil {
+			t.Fatalf("cold write failed: %v", err)
+		}
+		buf := make([]byte, 64)
+		n, err := conn1.Read(buf)
+		if err != nil && !errors.Is(err, io.EOF) {
+			t.Fatalf("cold read failed: %v", err)
+		}
+		if string(buf[:n]) != "cp-1" {
+			t.Fatalf("cold echo mismatch: got %q", string(buf[:n]))
+		}
+		_ = conn1.Close()
+
+		time.Sleep(50 * time.Millisecond)
+		c.close()
+
+		conn2, err := c.tcp(context.Background())
+		if err != nil {
+			t.Fatalf("0-RTT dial (ChromeParrot) failed: %v", err)
+		}
+		if _, err := conn2.Write([]byte("cp-0rtt")); err != nil {
+			t.Fatalf("0-RTT write failed: %v", err)
+		}
+		n, err = conn2.Read(buf)
+		if err != nil && !errors.Is(err, io.EOF) {
+			t.Fatalf("0-RTT read failed: %v", err)
+		}
+		if string(buf[:n]) != "cp-0rtt" {
+			t.Fatalf("0-RTT echo mismatch: got %q", string(buf[:n]))
+		}
+		_ = conn2.Close()
+
+		<-c.conn.HandshakeComplete()
+		state := c.conn.ConnectionState()
+		if !state.TLS.DidResume {
+			t.Fatalf("expected DidResume=true with ChromeParrot")
+		}
+		if !state.Used0RTT {
+			t.Fatalf("expected Used0RTT=true with ChromeParrot")
+		}
+	})
+
+	t.Run("StandardClientAgainstZeroRTTServer", func(t *testing.T) {
+		clientStreamCfg := newTestClientStreamConfig(authPass, false)
+		clientTLS := xtls.ConfigFromStreamSettings(clientStreamCfg).GetTLSConfig(xtls.WithDestination(dest))
+		clientTLS.InsecureSkipVerify = true
+		c := &client{
+			lock:       make(chan struct{}, 1),
+			dest:       dest,
+			config:     clientStreamCfg.ProtocolSettings.(*Config),
+			tlsConfig:  clientTLS,
+			quicParams: clientStreamCfg.QuicParams,
+		}
+		defer func() {
+			if c.conn != nil {
+				c.close()
+			}
+		}()
+
+		conn, err := c.tcp(context.Background())
+		if err != nil {
+			t.Fatalf("standard dial failed: %v", err)
+		}
+		if _, err := conn.Write([]byte("hello-std")); err != nil {
+			t.Fatalf("standard write failed: %v", err)
+		}
+		buf := make([]byte, 64)
+		n, err := conn.Read(buf)
+		if err != nil && !errors.Is(err, io.EOF) {
+			t.Fatalf("standard read failed: %v", err)
+		}
+		if string(buf[:n]) != "hello-std" {
+			t.Fatalf("standard echo mismatch: got %q", string(buf[:n]))
+		}
+		_ = conn.Close()
+	})
 }

@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/apernet/quic-go"
@@ -37,8 +38,9 @@ type httpHandler struct {
 	addConn     internet.ConnHandler
 	conn        *quic.Conn
 
-	auth bool
-	user *protocol.MemoryUser
+	auth      atomic.Bool
+	authReady chan struct{}
+	user      *protocol.MemoryUser
 }
 
 func (h *httpHandler) AuthHTTP(w http.ResponseWriter, r *http.Request) bool {
@@ -46,7 +48,7 @@ func (h *httpHandler) AuthHTTP(w http.ResponseWriter, r *http.Request) bool {
 		h.Lock()
 		defer h.Unlock()
 
-		if h.auth {
+		if h.auth.Load() {
 			w.Header().Set(ResponseHeaderUDPEnabled, strconv.FormatBool(h.validator != nil))
 			w.Header().Set(CommonHeaderCCRX, strconv.FormatUint(h.quicParams.BrutalDown, 10))
 			w.Header().Set(CommonHeaderPadding, AuthResponsePadding.String())
@@ -66,8 +68,9 @@ func (h *httpHandler) AuthHTTP(w http.ResponseWriter, r *http.Request) bool {
 		}
 
 		if user != nil || ok {
-			h.auth = true
 			h.user = user
+			h.auth.Store(true)
+			close(h.authReady)
 
 			conn := h.conn
 			quicParams := h.quicParams
@@ -118,12 +121,31 @@ func (h *httpHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *httpHandler) StreamDispatcher(ft http3.FrameType, stream *quic.Stream, err error) (bool, error) {
-	if err != nil || !h.auth {
+	if err != nil {
 		return false, nil
 	}
 
 	switch ft {
 	case FrameTypeTCPRequest:
+		if !h.auth.Load() {
+			if !h.config.EnableZeroRtt {
+				return false, nil
+			}
+			timer := time.NewTimer(zeroRttAuthWaitTimeout)
+			select {
+			case <-h.authReady:
+				timer.Stop()
+			case <-h.conn.Context().Done():
+				timer.Stop()
+				return false, nil
+			case <-timer.C:
+				return false, nil
+			}
+			if !h.auth.Load() {
+				return false, nil
+			}
+		}
+
 		if _, err := quicvarint.Read(quicvarint.NewReader(stream)); err != nil {
 			return false, err
 		}
@@ -142,6 +164,12 @@ func (h *httpHandler) StreamDispatcher(ft http3.FrameType, stream *quic.Stream, 
 	}
 }
 
+type quicListener interface {
+	Accept(context.Context) (*quic.Conn, error)
+	Addr() net.Addr
+	Close() error
+}
+
 type Listener struct {
 	validator   *account.Validator
 	config      *Config
@@ -151,7 +179,7 @@ type Listener struct {
 
 	pktConn  net.PacketConn
 	tr       *quic.Transport
-	listener *quic.Listener
+	listener quicListener
 }
 
 func (l *Listener) handleClient(conn *quic.Conn) {
@@ -162,6 +190,7 @@ func (l *Listener) handleClient(conn *quic.Conn) {
 		quicParams:  l.quicParams,
 		addConn:     l.addConn,
 		conn:        conn,
+		authReady:   make(chan struct{}),
 	}
 	h3s := http3.Server{
 		Handler:          handler,
@@ -317,6 +346,10 @@ func Listen(ctx context.Context, address net.Address, port net.Port, streamSetti
 		quicConfig.MaxIncomingStreams = 1024
 	}
 
+	if config.EnableZeroRtt {
+		quicConfig.Allow0RTT = true
+	}
+
 	var pktConn net.PacketConn
 	var err error
 	if streamSettings.FinalMask != nil {
@@ -336,7 +369,14 @@ func Listen(ctx context.Context, address net.Address, port net.Port, streamSetti
 
 	tr := &quic.Transport{Conn: pktConn, DisableGSO: quicParams.DisableGSO, StatelessResetKey: k}
 
-	listener, err := tr.Listen(tlsConfig.GetTLSConfig(tls.WithNextProto("h3")), quicConfig)
+	tlsConf := tlsConfig.GetTLSConfig(tls.WithNextProto("h3"))
+	var listener quicListener
+	if config.EnableZeroRtt {
+		_, _ = tlsConf.DecryptTicket(nil, gotls.ConnectionState{})
+		listener, err = tr.ListenEarly(tlsConf, quicConfig)
+	} else {
+		listener, err = tr.Listen(tlsConf, quicConfig)
+	}
 	if err != nil {
 		_ = tr.Close()
 		_ = pktConn.Close()

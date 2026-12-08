@@ -766,6 +766,7 @@ type HysteriaConfig struct {
 	Auth           string     `json:"auth"`
 	UdpIdleTimeout int64      `json:"udpIdleTimeout"`
 	Masquerade     Masquerade `json:"masquerade"`
+	EnableZeroRtt  bool       `json:"enableZeroRtt"`
 }
 
 func (c *HysteriaConfig) Build() (proto.Message, error) {
@@ -789,6 +790,7 @@ func (c *HysteriaConfig) Build() (proto.Message, error) {
 	config.MasqString = c.Masquerade.Content
 	config.MasqStringHeaders = c.Masquerade.Headers
 	config.MasqStringStatusCode = c.Masquerade.StatusCode
+	config.EnableZeroRtt = c.EnableZeroRtt
 
 	if config.UdpIdleTimeout == 0 {
 		config.UdpIdleTimeout = 60

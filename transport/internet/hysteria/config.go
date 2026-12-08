@@ -24,6 +24,7 @@ const (
 	MaxDatagramFrameSize      = 1200
 	udpMessageChanSize        = 1024
 	idleCleanupInterval       = 1 * time.Second
+	zeroRttAuthWaitTimeout    = 5 * time.Second
 )
 
 const (

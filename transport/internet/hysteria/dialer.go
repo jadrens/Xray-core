@@ -3,6 +3,7 @@ package hysteria
 import (
 	"context"
 	gotls "crypto/tls"
+	stderrors "errors"
 	"net/http"
 	"net/url"
 	"reflect"
@@ -92,7 +93,7 @@ func (c *client) dial(ctx context.Context) error {
 		MaxIdleTimeout:                 time.Duration(quicParams.MaxIdleTimeout) * time.Second,
 		KeepAlivePeriod:                time.Duration(quicParams.KeepAlivePeriod) * time.Second,
 		DisablePathMTUDiscovery:        quicParams.DisablePathMtuDiscovery || (runtime.GOOS != "linux" && runtime.GOOS != "windows" && runtime.GOOS != "darwin"),
-		ChromeParrot:                   !quicParams.DisableChromeParrot,
+		ChromeParrot:                   !quicParams.DisableChromeParrot && !c.config.EnableZeroRtt,
 		EnableDatagrams:                true,
 		MaxDatagramFrameSize:           MaxDatagramFrameSize,
 		OmitMaxDatagramFrameSize:       true,
@@ -145,9 +146,27 @@ func (c *client) dial(ctx context.Context) error {
 
 	tr := &quic.Transport{Conn: pktConn, DisableGSO: quicParams.DisableGSO}
 
-	if !quicParams.DisableChromeParrot {
+	if quicConfig.ChromeParrot {
 		tr.ConnectionIDGenerator = quic.ZeroLengthConnectionIDGenerator{}
 		c.tlsConfig.GetCertificate = nil
+	}
+
+	req := &http.Request{
+		Method: http.MethodPost,
+		URL: &url.URL{
+			Scheme: "https",
+			Host:   URLHost,
+			Path:   URLPath,
+		},
+		Header: http.Header{
+			RequestHeaderAuth:   []string{c.config.Auth},
+			CommonHeaderCCRX:    []string{strconv.FormatUint(quicParams.BrutalDown, 10)},
+			CommonHeaderPadding: []string{AuthRequestPadding.String()},
+		},
+	}
+
+	if c.config.EnableZeroRtt {
+		return c.dialZeroRtt(ctx, tr, pktConn, udpAddr, quicConfig, quicParams, req)
 	}
 
 	var conn *quic.Conn
@@ -161,19 +180,6 @@ func (c *client) dial(ctx context.Context) error {
 			}
 			conn = qc
 			return qc, nil
-		},
-	}
-	req := &http.Request{
-		Method: http.MethodPost,
-		URL: &url.URL{
-			Scheme: "https",
-			Host:   URLHost,
-			Path:   URLPath,
-		},
-		Header: http.Header{
-			RequestHeaderAuth:   []string{c.config.Auth},
-			CommonHeaderCCRX:    []string{strconv.FormatUint(quicParams.BrutalDown, 10)},
-			CommonHeaderPadding: []string{AuthRequestPadding.String()},
 		},
 	}
 	resp, err := rt.RoundTrip(req.WithContext(ctx))
@@ -200,6 +206,22 @@ func (c *client) dial(ctx context.Context) error {
 	down, _ := strconv.ParseUint(resp.Header.Get(CommonHeaderCCRX), 10, 64)
 	errors.LogDebug(context.Background(), "ECHAccepted ", conn.ConnectionState().TLS.ECHAccepted)
 
+	applyClientCongestion(conn, quicParams, down)
+
+	c.pktConn = pktConn
+	c.tr = tr
+	c.conn = conn
+	c.udpSM = &udpSessionManager{
+		conn: conn,
+		m:    make(map[uint32]*InterConn),
+		next: 1,
+	}
+	go c.udpSM.run()
+
+	return nil
+}
+
+func applyClientCongestion(conn *quic.Conn, quicParams *internet.QuicParams, down uint64) {
 	switch quicParams.Congestion {
 	case "reno":
 	case "bbr":
@@ -215,6 +237,87 @@ func (c *client) dial(ctx context.Context) error {
 	default:
 		panic(quicParams.Congestion)
 	}
+}
+
+func (c *client) dialZeroRtt(ctx context.Context, tr *quic.Transport, pktConn net.PacketConn, udpAddr net.Addr, quicConfig *quic.Config, quicParams *internet.QuicParams, req *http.Request) error {
+	tlsCfg := c.tlsConfig.Clone()
+	tlsCfg.NextProtos = []string{http3.NextProtoH3}
+
+	conn, err := tr.DialEarly(ctx, udpAddr, tlsCfg, quicConfig)
+	if err != nil {
+		_ = tr.Close()
+		_ = pktConn.Close()
+		return err
+	}
+
+	cleanup := func() {
+		_ = conn.CloseWithError(closeErrCodeProtocolError, "")
+		_ = tr.Close()
+		_ = pktConn.Close()
+	}
+
+	sendAuth := func(qconn *quic.Conn) (*http3.RequestStream, error) {
+		h3t := &http3.Transport{
+			TLSClientConfig: tlsCfg,
+			QUICConfig:      quicConfig,
+		}
+		h3Conn := h3t.NewClientConn(qconn)
+		reqStream, err := h3Conn.OpenRequestStream(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if err := reqStream.SendRequestHeader(req); err != nil {
+			return nil, err
+		}
+		if err := reqStream.Close(); err != nil {
+			return nil, err
+		}
+		return reqStream, nil
+	}
+
+	reqStream, err := sendAuth(conn)
+	if stderrors.Is(err, quic.Err0RTTRejected) {
+		conn, err = conn.NextConnection(ctx)
+		if err == nil {
+			reqStream, err = sendAuth(conn)
+		}
+	}
+	if err != nil {
+		cleanup()
+		return err
+	}
+
+	isEarly := false
+	select {
+	case <-conn.HandshakeComplete():
+	default:
+		isEarly = true
+	}
+
+	if !isEarly {
+		resp, err := reqStream.ReadResponse()
+		if stderrors.Is(err, quic.Err0RTTRejected) {
+			conn, err = conn.NextConnection(ctx)
+			if err == nil {
+				reqStream, err = sendAuth(conn)
+			}
+			if err == nil {
+				resp, err = reqStream.ReadResponse()
+			}
+		}
+		if err != nil {
+			cleanup()
+			return err
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != StatusAuthOK {
+			cleanup()
+			return errors.New("auth failed code ", resp.StatusCode)
+		}
+		down, _ := strconv.ParseUint(resp.Header.Get(CommonHeaderCCRX), 10, 64)
+		errors.LogDebug(context.Background(), "ECHAccepted ", conn.ConnectionState().TLS.ECHAccepted)
+		applyClientCongestion(conn, quicParams, down)
+	}
 
 	c.pktConn = pktConn
 	c.tr = tr
@@ -225,6 +328,26 @@ func (c *client) dial(ctx context.Context) error {
 		next: 1,
 	}
 	go c.udpSM.run()
+
+	if isEarly {
+		go func(qconn *quic.Conn, rs *http3.RequestStream) {
+			resp, err := rs.ReadResponse()
+			if err != nil {
+				errors.LogDebugInner(context.Background(), err, "hysteria 0-RTT auth failed")
+				_ = qconn.CloseWithError(closeErrCodeProtocolError, "")
+				return
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != StatusAuthOK {
+				errors.LogDebug(context.Background(), "hysteria 0-RTT auth failed code ", resp.StatusCode)
+				_ = qconn.CloseWithError(closeErrCodeProtocolError, "")
+				return
+			}
+			down, _ := strconv.ParseUint(resp.Header.Get(CommonHeaderCCRX), 10, 64)
+			errors.LogDebug(context.Background(), "ECHAccepted ", qconn.ConnectionState().TLS.ECHAccepted)
+			applyClientCongestion(qconn, quicParams, down)
+		}(conn, reqStream)
+	}
 
 	return nil
 }
