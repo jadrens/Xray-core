@@ -168,7 +168,14 @@ func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest ne
 		}
 	}
 
-	return dialer.DialContext(ctx, dest.Network.SystemString(), dest.NetAddr())
+	conn, err := dialer.DialContext(ctx, dest.Network.SystemString(), dest.NetAddr())
+	if err != nil {
+		return nil, err
+	}
+	if dest.Network == net.Network_TCP && sockopt != nil && sockopt.Tfo > 0 && sockopt.TfoMitigationSplitWrite {
+		return NewTFOSplitWriteConn(conn), nil
+	}
+	return conn, nil
 }
 
 func (d *DefaultSystemDialer) DestIpAddress() net.IP {

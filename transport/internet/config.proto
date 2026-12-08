@@ -149,6 +149,8 @@ message SocketConfig {
   HappyEyeballsConfig happy_eyeballs = 22;
 
   repeated string trusted_x_forwarded_for = 23;
+
+  bool tfo_mitigation_split_write = 24;
 }
 
 message HappyEyeballsConfig {

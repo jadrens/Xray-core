@@ -826,6 +826,10 @@ func UnwrapRawConn(conn net.Conn) (net.Conn, stats.Counter, stats.Counter) {
 
 		conn = finalmask.UnwrapTcpMask(conn)
 
+		if tc, ok := conn.(*internet.TFOSplitWriteConn); ok && tc.FirstWriteDone() {
+			conn = tc.RawConn()
+		}
+
 		if pc, ok := conn.(*proxyproto.Conn); ok {
 			conn = pc.Raw()
 			// 8192 > 4096, there is no need to process pc's bufReader
@@ -925,6 +929,9 @@ func readV(ctx context.Context, reader buf.Reader, writer buf.Writer, timer sign
 func IsRAWTransportWithoutSecurity(conn stat.Connection) bool {
 	iConn := stat.TryUnwrapStatsConn(conn)
 	iConn = finalmask.UnwrapTcpMask(iConn)
+	if tc, ok := iConn.(*internet.TFOSplitWriteConn); ok {
+		iConn = tc.RawConn()
+	}
 	_, ok1 := iConn.(*proxyproto.Conn)
 	_, ok2 := iConn.(*net.TCPConn)
 	_, ok3 := iConn.(*internet.UnixConnWrapper)
