@@ -30,8 +30,6 @@ import (
 )
 
 const (
-	echCapInPlaceReality byte = 0x01
-
 	tlsCipherAES128GCM        uint16 = 0x1301
 	tlsCipherAES256GCM        uint16 = 0x1302
 	tlsCipherChaCha20Poly1305 uint16 = 0x1303

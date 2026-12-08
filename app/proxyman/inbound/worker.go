@@ -10,7 +10,9 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	c "github.com/xtls/xray-core/common/ctx"
 	"github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal/done"
@@ -133,11 +135,24 @@ func (w *tcpWorker) Proxy() proxy.Inbound {
 	return w.proxy
 }
 
+type spliceUserLookup interface {
+	LookupUser(id [16]byte) *protocol.MemoryUser
+}
+
 func (w *tcpWorker) spliceDispatch(
 	dest net.Destination,
+	userUUID [16]byte,
 	rawConn net.Conn,
 	makeLink func(statConn net.Conn, cancel context.CancelFunc) (*session.Inbound, *transport.Link, func()),
 ) error {
+	var user *protocol.MemoryUser
+	if lookup, ok := w.proxy.(spliceUserLookup); ok {
+		user = lookup.LookupUser(userUUID)
+		if user == nil {
+			return errors.New("REALITY ECH-Splice: unknown user UUID")
+		}
+	}
+
 	statConn := rawConn
 	if w.uplinkCounter != nil || w.downlinkCounter != nil {
 		statConn = &stat.CounterConnection{
@@ -161,7 +176,20 @@ func (w *tcpWorker) spliceDispatch(
 	inbound.Gateway = net.TCPDestination(w.address, w.port)
 	inbound.Tag = w.tag
 	inbound.Name = "reality-ech-splice"
+	inbound.User = user
 	sessCtx = session.ContextWithInbound(sessCtx, inbound)
+
+	email := ""
+	if user != nil {
+		email = user.Email
+	}
+	sessCtx = log.ContextWithAccessMessage(sessCtx, &log.AccessMessage{
+		From:   statConn.RemoteAddr(),
+		To:     dest,
+		Status: log.AccessAccepted,
+		Reason: "",
+		Email:  email,
+	})
 
 	content := new(session.Content)
 	content.SniffingRequest = w.sniffingRequest

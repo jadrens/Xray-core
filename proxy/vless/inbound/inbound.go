@@ -24,6 +24,7 @@ import (
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal"
 	"github.com/xtls/xray-core/common/task"
+	"github.com/xtls/xray-core/common/uuid"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features"
 	"github.com/xtls/xray-core/features/dns"
@@ -83,6 +84,14 @@ type Handler struct {
 	ctx                    context.Context
 	fallbacks              map[string]map[string]map[string]*Fallback // or nil
 	// regexps               map[string]*regexp.Regexp       // or nil
+}
+
+// LookupUser returns the configured VLESS user matching id, or nil if not found.
+func (h *Handler) LookupUser(id [16]byte) *protocol.MemoryUser {
+	if h == nil || h.validator == nil {
+		return nil
+	}
+	return h.validator.Get(uuid.UUID(id))
 }
 
 // New creates a new VLess inbound handler.

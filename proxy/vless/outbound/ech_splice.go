@@ -26,6 +26,7 @@ import (
 	"github.com/xtls/xray-core/features/dns"
 	"github.com/xtls/xray-core/features/policy"
 	"github.com/xtls/xray-core/proxy"
+	"github.com/xtls/xray-core/proxy/vless"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/reality"
@@ -445,7 +446,7 @@ func newECHSpliceClientState(streamSettings *internet.MemoryStreamConfig, hasEnc
 	}
 	st := &echSpliceClientState{
 		serverPub:  serverPub,
-		salt:       sha256.Sum256([]byte("xray-reality-ech-splice-v2:" + realityCfg.SpliceSecret)),
+		salt:       sha256.Sum256([]byte("xray-reality-ech-splice-v3:" + realityCfg.SpliceSecret)),
 		secret:     realityCfg.SpliceSecret,
 		coverSNI:   realityCfg.ServerName,
 		nonTLS13:   newClientNonTLS13Cache(clientNonTLS13TTL),
@@ -678,6 +679,15 @@ func (h *Handler) tryProcessECHSplice(
 		return false, newPrefixMultiBufferReader(firstBuf, link.Reader, hitEOF), false, false, nil
 	}
 
+	if rec == nil || rec.User == nil || rec.User.Account == nil {
+		return false, newPrefixMultiBufferReader(firstBuf, link.Reader, hitEOF), false, false, nil
+	}
+	vlessAccount, ok := rec.User.Account.(*vless.MemoryAccount)
+	if !ok || vlessAccount.ID == nil {
+		return false, newPrefixMultiBufferReader(firstBuf, link.Reader, hitEOF), false, false, nil
+	}
+	userUUID := [16]byte(vlessAccount.ID.UUID())
+
 	trailing := firstBuf[recLen:]
 	sess, mErr := reality.MaskECHClientHelloSession(
 		parsedCH,
@@ -686,6 +696,7 @@ func (h *Handler) tryProcessECHSplice(
 		h.echSplice.salt,
 		h.echSplice.coverSNI,
 		spliceTarget,
+		userUUID,
 		time.Now(),
 	)
 	if mErr != nil {

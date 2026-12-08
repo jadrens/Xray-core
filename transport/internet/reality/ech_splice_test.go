@@ -77,6 +77,7 @@ func TestMaskUnmaskECHRoundtrip(t *testing.T) {
 	coverSNI := "cover.example.com"
 	serverNames := map[string]bool{coverSNI: true}
 	now := time.Unix(1770000000, 0)
+	testUUID := [16]byte{0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x41, 0x22, 0x83, 0x94, 0xa5, 0xb6, 0xc7, 0xd8, 0xe9, 0xfa}
 
 	cases := []struct {
 		name   string
@@ -87,6 +88,11 @@ func TestMaskUnmaskECHRoundtrip(t *testing.T) {
 			name:   "domain-sni",
 			orig:   buildTestClientHello("www.google.com", true),
 			target: SpliceTarget{AddrType: echAtypDomain, Domain: "www.google.com", Port: 443},
+		},
+		{
+			name:   "domain-sni-mismatch-and-non443-port",
+			orig:   buildTestClientHello("Inner.Example.COM", true),
+			target: SpliceTarget{AddrType: echAtypDomain, Domain: "inner.example.com", Port: 8443},
 		},
 		{
 			name: "preserve-grease-ech-and-psk",
@@ -111,7 +117,7 @@ func TestMaskUnmaskECHRoundtrip(t *testing.T) {
 	seenCfgIDs := make(map[byte]bool)
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			masked, err := MaskECHClientHello(tc.orig, priv.PublicKey(), secret, coverSNI, tc.target, now)
+			masked, err := MaskECHClientHello(tc.orig, priv.PublicKey(), secret, coverSNI, tc.target, testUUID, now)
 			if err != nil {
 				t.Fatalf("MaskECHClientHello: %v", err)
 			}
@@ -136,7 +142,7 @@ func TestMaskUnmaskECHRoundtrip(t *testing.T) {
 			seenCfgIDs[echData[5]] = true
 
 			var replayed bool
-			restored, gotTarget, err := UnmaskECHClientHello(masked, priv, secret, serverNames, now, 30*time.Second, func([32]byte) bool {
+			restored, gotTarget, gotUUID, err := UnmaskECHClientHello(masked, priv, secret, serverNames, now, 30*time.Second, func([32]byte) bool {
 				if replayed {
 					return true
 				}
@@ -152,16 +158,19 @@ func TestMaskUnmaskECHRoundtrip(t *testing.T) {
 			if gotTarget != tc.target {
 				t.Fatalf("target mismatch: got %+v want %+v", gotTarget, tc.target)
 			}
+			if gotUUID != testUUID {
+				t.Fatalf("uuid mismatch: got %x want %x", gotUUID, testUUID)
+			}
 
 			// Tampering outer ClientHello outside ECH extension must fail full-AAD check.
 			tampered := append([]byte(nil), masked...)
 			tampered[45] ^= 0xff // inside random / cipher suites
-			if _, _, err := UnmaskECHClientHello(tampered, priv, secret, serverNames, now, 30*time.Second, nil); err == nil {
+			if _, _, _, err := UnmaskECHClientHello(tampered, priv, secret, serverNames, now, 30*time.Second, nil); err == nil {
 				t.Fatal("expected full-ClientHello AAD tamper rejection")
 			}
 
 			// Replay must be rejected.
-			if _, _, err := UnmaskECHClientHello(masked, priv, secret, serverNames, now, 30*time.Second, func([32]byte) bool {
+			if _, _, _, err := UnmaskECHClientHello(masked, priv, secret, serverNames, now, 30*time.Second, func([32]byte) bool {
 				return true
 			}); err == nil {
 				t.Fatal("expected replay rejection")
@@ -236,33 +245,34 @@ func TestUnmaskECHSecurityGuards(t *testing.T) {
 	now := time.Unix(1770000000, 0)
 	orig := buildTestClientHello("www.example.com", true)
 	target := SpliceTarget{AddrType: echAtypDomain, Domain: "www.example.com", Port: 443}
-	masked, err := MaskECHClientHello(orig, priv.PublicKey(), secret, coverSNI, target, now)
+	var testUUID [16]byte
+	masked, err := MaskECHClientHello(orig, priv.PublicKey(), secret, coverSNI, target, testUUID, now)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	// Wrong secret
-	if _, _, err := UnmaskECHClientHello(masked, priv, "wrong-secret", map[string]bool{coverSNI: true}, now, 30*time.Second, nil); err == nil {
+	if _, _, _, err := UnmaskECHClientHello(masked, priv, "wrong-secret", map[string]bool{coverSNI: true}, now, 30*time.Second, nil); err == nil {
 		t.Fatal("expected wrong secret error")
 	}
 	// Wrong outer SNI
-	if _, _, err := UnmaskECHClientHello(masked, priv, secret, map[string]bool{"other.example.com": true}, now, 30*time.Second, nil); err == nil {
+	if _, _, _, err := UnmaskECHClientHello(masked, priv, secret, map[string]bool{"other.example.com": true}, now, 30*time.Second, nil); err == nil {
 		t.Fatal("expected outer SNI rejection")
 	}
 	// Expired timestamp
-	if _, _, err := UnmaskECHClientHello(masked, priv, secret, map[string]bool{coverSNI: true}, now.Add(60*time.Second), 30*time.Second, nil); err == nil {
+	if _, _, _, err := UnmaskECHClientHello(masked, priv, secret, map[string]bool{coverSNI: true}, now.Add(60*time.Second), 30*time.Second, nil); err == nil {
 		t.Fatal("expected timestamp expiry rejection")
 	}
 	// FakeIP refusal
-	if _, err := MaskECHClientHello(orig, priv.PublicKey(), secret, coverSNI, SpliceTarget{AddrType: echAtypIPv4, IP: netip.MustParseAddr("198.18.0.1"), Port: 443}, now); err == nil {
+	if _, err := MaskECHClientHello(orig, priv.PublicKey(), secret, coverSNI, SpliceTarget{AddrType: echAtypIPv4, IP: netip.MustParseAddr("198.18.0.1"), Port: 443}, testUUID, now); err == nil {
 		t.Fatal("expected FakeIP rejection")
 	}
 	// Port 0 refusal
-	if _, err := MaskECHClientHello(orig, priv.PublicKey(), secret, coverSNI, SpliceTarget{AddrType: echAtypDomain, Domain: "www.example.com", Port: 0}, now); err == nil {
+	if _, err := MaskECHClientHello(orig, priv.PublicKey(), secret, coverSNI, SpliceTarget{AddrType: echAtypDomain, Domain: "www.example.com", Port: 0}, testUUID, now); err == nil {
 		t.Fatal("expected port 0 rejection")
 	}
 	// 2001:2::/48 FakeIP refusal
-	if _, err := MaskECHClientHello(orig, priv.PublicKey(), secret, coverSNI, SpliceTarget{AddrType: echAtypIPv6, IP: netip.MustParseAddr("2001:2::5"), Port: 443}, now); err == nil {
+	if _, err := MaskECHClientHello(orig, priv.PublicKey(), secret, coverSNI, SpliceTarget{AddrType: echAtypIPv6, IP: netip.MustParseAddr("2001:2::5"), Port: 443}, testUUID, now); err == nil {
 		t.Fatal("expected 2001:2::/48 FakeIP rejection")
 	}
 	if _, err := SpliceTargetFromDestination(xraynet.TCPDestination(xraynet.ParseAddress("2001:2::5"), 443)); err == nil {
@@ -270,7 +280,7 @@ func TestUnmaskECHSecurityGuards(t *testing.T) {
 	}
 	// TLS 1.2 refusal
 	tls12 := buildTestClientHello("www.example.com", false)
-	if _, err := MaskECHClientHello(tls12, priv.PublicKey(), secret, coverSNI, target, now); err == nil {
+	if _, err := MaskECHClientHello(tls12, priv.PublicKey(), secret, coverSNI, target, testUUID, now); err == nil {
 		t.Fatal("expected TLS 1.2 ClientHello rejection")
 	}
 }
@@ -446,7 +456,7 @@ func TestSpliceHandlerPassThroughAndDowngrade(t *testing.T) {
 	}()
 	origCH := buildTestClientHello("origin12.test", true)
 	masked12, err := MaskECHClientHello(origCH, priv.PublicKey(), secret, coverSNI,
-		SpliceTarget{AddrType: echAtypIPv4, IP: netip.MustParseAddr("127.0.0.1"), Port: port12}, time.Now())
+		SpliceTarget{AddrType: echAtypIPv4, IP: netip.MustParseAddr("127.0.0.1"), Port: port12}, [16]byte{}, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -508,7 +518,7 @@ func TestSpliceHandlerPassThroughAndDowngrade(t *testing.T) {
 		}
 	}()
 	maskedHRR, err := MaskECHClientHello(buildTestClientHello("hrr.test", true), priv.PublicKey(), secret, coverSNI,
-		SpliceTarget{AddrType: echAtypIPv4, IP: netip.MustParseAddr("127.0.0.1"), Port: hrrPort}, time.Now())
+		SpliceTarget{AddrType: echAtypIPv4, IP: netip.MustParseAddr("127.0.0.1"), Port: hrrPort}, [16]byte{}, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -524,12 +534,15 @@ func TestSpliceHandlerPassThroughAndDowngrade(t *testing.T) {
 		t.Fatal("HRR target MUST NOT be marked as non-TLS1.3")
 	}
 
-	// 5. SpliceHandlerWithDispatcher verifies DispatchLink + CanSpliceCopy flip on ServerHello.
+	// 5. SpliceHandlerWithDispatcher verifies DispatchLink + userUUID propagation + CanSpliceCopy flip on ServerHello.
 	var canSpliceAtEnd int
+	var gotDispatchUUID [16]byte
+	wantDispatchUUID := [16]byte{0xde, 0xad, 0xbe, 0xef, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}
 	dispHandler := NewSpliceHandlerWithDispatcher(
 		&Config{EnableEchSplice: true, SpliceSecret: secret, SpliceMaxTimeDiff: 30000},
 		&goreality.Config{PrivateKey: priv, ServerNames: map[string]bool{coverSNI: true}},
-		func(dest xraynet.Destination, rawConn xraynet.Conn, makeLink func(xraynet.Conn, context.CancelFunc) (*session.Inbound, *transport.Link, func())) error {
+		func(dest xraynet.Destination, userUUID [16]byte, rawConn xraynet.Conn, makeLink func(xraynet.Conn, context.CancelFunc) (*session.Inbound, *transport.Link, func())) error {
+			gotDispatchUUID = userUUID
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			inbound, link, cleanup := makeLink(rawConn, cancel)
@@ -567,6 +580,7 @@ func TestSpliceHandlerPassThroughAndDowngrade(t *testing.T) {
 		secret:   secret,
 		coverSNI: coverSNI,
 		target:   SpliceTarget{AddrType: echAtypIPv4, IP: netip.MustParseAddr("127.0.0.1"), Port: port13},
+		userUUID: wantDispatchUUID,
 	}
 	tlsClient5 := gotls.Client(maskingConn5, &gotls.Config{
 		ServerName:         "origin13.test",
@@ -589,6 +603,9 @@ func TestSpliceHandlerPassThroughAndDowngrade(t *testing.T) {
 	if canSpliceAtEnd != 1 {
 		t.Fatalf("expected inbound.CanSpliceCopy == 1 after TLS 1.3 ServerHello, got %d", canSpliceAtEnd)
 	}
+	if gotDispatchUUID != wantDispatchUUID {
+		t.Fatalf("dispatcher received userUUID %x, want %x", gotDispatchUUID, wantDispatchUUID)
+	}
 }
 
 type clientHelloMaskConn struct {
@@ -597,13 +614,14 @@ type clientHelloMaskConn struct {
 	secret   string
 	coverSNI string
 	target   SpliceTarget
+	userUUID [16]byte
 	masked   bool
 }
 
 func (c *clientHelloMaskConn) Write(p []byte) (int, error) {
 	if !c.masked {
 		c.masked = true
-		out, err := MaskECHClientHello(p, c.pub, c.secret, c.coverSNI, c.target, time.Now())
+		out, err := MaskECHClientHello(p, c.pub, c.secret, c.coverSNI, c.target, c.userUUID, time.Now())
 		if err != nil {
 			return 0, err
 		}
@@ -670,14 +688,14 @@ func TestECHSpliceSecurityAndValidationEdgeCases(t *testing.T) {
 		if err := validateTargetHost(tgt); err == nil {
 			t.Fatalf("expected validateTargetHost to reject %+v", tgt)
 		}
-		if _, err := MaskECHClientHello(ch, priv.PublicKey(), secret, "cover.example.com", tgt, now); err == nil {
+		if _, err := MaskECHClientHello(ch, priv.PublicKey(), secret, "cover.example.com", tgt, [16]byte{}, now); err == nil {
 			t.Fatalf("expected MaskECHClientHello to reject target %+v", tgt)
 		}
 	}
 
 	// Reject IP literal or invalid characters in coverSNI.
 	for _, badCover := range []string{"", "1.1.1.1", "2606:4700::1", "cover.test/path", "bad[1].test"} {
-		if _, err := MaskECHClientHello(ch, priv.PublicKey(), secret, badCover, SpliceTarget{AddrType: echAtypDomain, Domain: "www.example.com", Port: 443}, now); err == nil {
+		if _, err := MaskECHClientHello(ch, priv.PublicKey(), secret, badCover, SpliceTarget{AddrType: echAtypDomain, Domain: "www.example.com", Port: 443}, [16]byte{}, now); err == nil {
 			t.Fatalf("expected MaskECHClientHello to reject coverSNI %q", badCover)
 		}
 	}
@@ -773,16 +791,16 @@ func TestHandleOrPassThroughTimeoutSkewAndReplayFull(t *testing.T) {
 
 	// 1. Case-insensitive SNI match check via UnmaskECHClientHello.
 	ch := buildTestClientHello("www.google.com", true)
-	masked, err := MaskECHClientHello(ch, priv.PublicKey(), secret, coverSNI, SpliceTarget{AddrType: echAtypDomain, Domain: "www.google.com", Port: 443}, time.Now())
+	masked, err := MaskECHClientHello(ch, priv.PublicKey(), secret, coverSNI, SpliceTarget{AddrType: echAtypDomain, Domain: "www.google.com", Port: 443}, [16]byte{}, time.Now())
 	if err != nil {
 		t.Fatalf("MaskECHClientHello: %v", err)
 	}
-	if _, _, err := UnmaskECHClientHello(masked, priv, secret, h.serverNames, time.Now(), 60*time.Second, nil); err != nil {
+	if _, _, _, err := UnmaskECHClientHello(masked, priv, secret, h.serverNames, time.Now(), 60*time.Second, nil); err != nil {
 		t.Fatalf("expected case-insensitive serverNames match, got %v", err)
 	}
 
 	// 2. Authenticated client out-of-skew must abort with 0 bytes (handled=true, err=nil), NOT passThrough to cover site.
-	skewedCH, err := MaskECHClientHello(ch, priv.PublicKey(), secret, "cover.example.com", SpliceTarget{AddrType: echAtypDomain, Domain: "www.google.com", Port: 443}, time.Now().Add(-5*time.Minute))
+	skewedCH, err := MaskECHClientHello(ch, priv.PublicKey(), secret, "cover.example.com", SpliceTarget{AddrType: echAtypDomain, Domain: "www.google.com", Port: 443}, [16]byte{}, time.Now().Add(-5*time.Minute))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -928,11 +946,11 @@ func BenchmarkXrayMaskUnmaskECHClientHello(b *testing.B) {
 		if err != nil {
 			b.Fatal(err)
 		}
-		masked, err := MaskECHClientHelloParsed(ch, serverPub, serverPubBytes, salt, "cover.example.com", target, now)
+		masked, err := MaskECHClientHelloParsed(ch, serverPub, serverPubBytes, salt, "cover.example.com", target, [16]byte{}, now)
 		if err != nil {
 			b.Fatal(err)
 		}
-		if _, _, err := unmaskECHClientHelloWithKeys(masked, priv, serverPubBytes, salt[:], allowedSNIs, now, time.Minute, nil); err != nil {
+		if _, _, _, err := unmaskECHClientHelloWithKeys(masked, priv, serverPubBytes, salt[:], allowedSNIs, now, time.Minute, nil); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -1016,11 +1034,11 @@ func TestInPlaceREALITYTLS13HandshakeAndChecks(t *testing.T) {
 				t.Fatal(err)
 			}
 			now := time.Now()
-			sess, err := MaskECHClientHelloSession(ch, serverPub, serverPubBytes, salt, "cover.example.com", target, now)
+			sess, err := MaskECHClientHelloSession(ch, serverPub, serverPubBytes, salt, "cover.example.com", target, [16]byte{}, now)
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, _, echCtx, err := unmaskECHClientHelloWithContext(sess.MaskedCH, priv, serverPubBytes, salt[:], allowedSNIs, now, time.Minute, nil)
+			_, _, _, echCtx, err := unmaskECHClientHelloWithContext(sess.MaskedCH, priv, serverPubBytes, salt[:], allowedSNIs, now, time.Minute, nil)
 			if err != nil {
 				t.Fatalf("unmaskECHClientHelloWithContext: %v", err)
 			}
@@ -1150,11 +1168,11 @@ func TestInPlaceHardeningEdgeCases(t *testing.T) {
 	target := SpliceTarget{AddrType: echAtypDomain, Domain: "hardening.example.com", Port: 443}
 	ch, _ := parseClientHello(buildTestClientHelloWithParams("hardening.example.com", tlsCipherAES128GCM, tlsGroupX25519))
 	now := time.Now()
-	sess, err := MaskECHClientHelloSession(ch, serverPub, serverPubBytes, salt, "cover.example.com", target, now)
+	sess, err := MaskECHClientHelloSession(ch, serverPub, serverPubBytes, salt, "cover.example.com", target, [16]byte{}, now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _, echCtx, err := unmaskECHClientHelloWithContext(sess.MaskedCH, priv, serverPubBytes, salt[:], allowedSNIs, now, time.Minute, nil)
+	_, _, _, echCtx, err := unmaskECHClientHelloWithContext(sess.MaskedCH, priv, serverPubBytes, salt[:], allowedSNIs, now, time.Minute, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1412,5 +1430,127 @@ func TestInPlaceTLS13AndSpliceReaderRound2Regressions(t *testing.T) {
 	}
 	if !tc.interrupted.Load() {
 		t.Fatal("expected splicePrefixReader.Interrupt() to interrupt InPlaceTLS13Conn")
+	}
+}
+
+func TestWireV3CompactFormatAndGuards(t *testing.T) {
+	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverPub := priv.PublicKey()
+	serverPubBytes := serverPub.Bytes()
+	secret := "wire-v3-compact-secret"
+	salt := deriveECHSalt(secret)
+	coverSNI := "cover.example.com"
+	now := time.Unix(1770000000, 0)
+	wantUUID := [16]byte{0xaa, 0xbb, 0xcc, 0xdd, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}
+
+	decryptRawPT := func(masked []byte) ([]byte, []byte, [12]byte) {
+		ch, pErr := parseClientHello(masked)
+		if pErr != nil {
+			t.Fatal(pErr)
+		}
+		echData := ch.extensions[ch.echExtIdx].data
+		pLen := int(binary.BigEndian.Uint16(echData[40:42]))
+		ephPub, kErr := ecdh.X25519().NewPublicKey(echData[8:40])
+		if kErr != nil {
+			t.Fatal(kErr)
+		}
+		shared, sErr := priv.ECDH(ephPub)
+		if sErr != nil {
+			t.Fatal(sErr)
+		}
+		aead, nonce, aErr := deriveECHAEAD(shared, salt[:], echData[8:40], serverPubBytes, echData[5])
+		if aErr != nil {
+			t.Fatal(aErr)
+		}
+		aad, aadErr := buildECHOuterAAD(masked, ch.echExtDataOffset, pLen)
+		if aadErr != nil {
+			t.Fatal(aadErr)
+		}
+		pt, oErr := aead.Open(nil, nonce, echData[echExtHeaderLen:echExtHeaderLen+pLen], aad)
+		if oErr != nil {
+			t.Fatalf("AEAD open failed: %v", oErr)
+		}
+		var nonceArr [12]byte
+		copy(nonceArr[:], nonce)
+		return pt, aad, nonceArr
+	}
+
+	// 1. Matching SNI + port 443 sets SNIMatchesTarget + DefaultPort443 and omits both origSNI and port.
+	origMatch := buildTestClientHello("www.example.com", true)
+	maskedMatch, err := MaskECHClientHello(origMatch, serverPub, secret, coverSNI,
+		SpliceTarget{AddrType: echAtypDomain, Domain: "www.example.com", Port: 443}, wantUUID, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ptMatch, _, _ := decryptRawPT(maskedMatch)
+	if ptMatch[0] != 3 {
+		t.Fatalf("version=%d want 3", ptMatch[0])
+	}
+	if (ptMatch[1] & (echFlagSNIMatchesTarget | echFlagDefaultPort443)) != (echFlagSNIMatchesTarget | echFlagDefaultPort443) {
+		t.Fatalf("expected SNIMatchesTarget|DefaultPort443 flags, got 0x%02x", ptMatch[1])
+	}
+	if binary.BigEndian.Uint32(ptMatch[2:6]) != uint32(now.Unix()) {
+		t.Fatalf("4B ts_sec mismatch: got %d want %d", binary.BigEndian.Uint32(ptMatch[2:6]), uint32(now.Unix()))
+	}
+	if !bytes.Equal(ptMatch[6:22], wantUUID[:]) {
+		t.Fatalf("UUID mismatch in pt")
+	}
+	// Exact payload before padding: 1+1+4+16 + (1+1+15) + 1 = 40 bytes; padLen = 128 - 41 = 87.
+	if ptMatch[len(ptMatch)-1] != 87 {
+		t.Fatalf("expected compact SNI-dedup padLen=87, got %d", ptMatch[len(ptMatch)-1])
+	}
+
+	// 2. Mismatched SNI (case difference) clears SNIMatchesTarget and restores exact case.
+	origMixed := buildTestClientHello("WWW.Example.COM", true)
+	maskedMixed, err := MaskECHClientHello(origMixed, serverPub, secret, coverSNI,
+		SpliceTarget{AddrType: echAtypDomain, Domain: "www.example.com", Port: 8443}, wantUUID, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ptMixed, _, _ := decryptRawPT(maskedMixed)
+	if (ptMixed[1] & (echFlagSNIMatchesTarget | echFlagDefaultPort443)) != 0 {
+		t.Fatalf("expected SNIMatchesTarget and DefaultPort443 cleared, got 0x%02x", ptMixed[1])
+	}
+	restoredMixed, gotTargetMixed, gotUUIDMixed, err := UnmaskECHClientHello(
+		maskedMixed, priv, secret, map[string]bool{coverSNI: true}, now, time.Minute, nil,
+	)
+	if err != nil || !bytes.Equal(restoredMixed, origMixed) || gotTargetMixed.Port != 8443 || gotUUIDMixed != wantUUID {
+		t.Fatalf("mismatched SNI roundtrip failed: err=%v eq=%v target=%+v", err, bytes.Equal(restoredMixed, origMixed), gotTargetMixed)
+	}
+
+	// 3. Reject reserved flag bits and non-zero padding bytes when re-sealed with valid AEAD.
+	reSeal := func(mutatedPT []byte, baseMasked []byte) []byte {
+		ch, _ := parseClientHello(baseMasked)
+		echData := ch.extensions[ch.echExtIdx].data
+		pLen := int(binary.BigEndian.Uint16(echData[40:42]))
+		ephPub, _ := ecdh.X25519().NewPublicKey(echData[8:40])
+		shared, _ := priv.ECDH(ephPub)
+		aead, nonce, _ := deriveECHAEAD(shared, salt[:], echData[8:40], serverPubBytes, echData[5])
+		aad, _ := buildECHOuterAAD(baseMasked, ch.echExtDataOffset, pLen)
+		out := append([]byte(nil), baseMasked...)
+		ctStart := ch.echExtDataOffset + echExtHeaderLen
+		aead.Seal(out[ctStart:ctStart], nonce, mutatedPT, aad)
+		return out
+	}
+
+	badFlagsPT := append([]byte(nil), ptMatch...)
+	badFlagsPT[1] |= 0x80
+	if _, _, _, err := UnmaskECHClientHello(reSeal(badFlagsPT, maskedMatch), priv, secret, map[string]bool{coverSNI: true}, now, time.Minute, nil); err == nil {
+		t.Fatal("expected reserved flag bit rejection")
+	}
+
+	badPadPT := append([]byte(nil), ptMatch...)
+	badPadPT[len(badPadPT)-2] = 0x01
+	if _, _, _, err := UnmaskECHClientHello(reSeal(badPadPT, maskedMatch), priv, secret, map[string]bool{coverSNI: true}, now, time.Minute, nil); err == nil {
+		t.Fatal("expected non-zero padding byte rejection")
+	}
+
+	v2PT := append([]byte(nil), ptMatch...)
+	v2PT[0] = 2
+	if _, _, _, err := UnmaskECHClientHello(reSeal(v2PT, maskedMatch), priv, secret, map[string]bool{coverSNI: true}, now, time.Minute, nil); err == nil {
+		t.Fatal("expected v2 payload rejection")
 	}
 }
