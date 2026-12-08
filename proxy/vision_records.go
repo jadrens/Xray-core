@@ -20,6 +20,7 @@ type visionTLSRecords struct {
 	headerBytes    int
 	bodyRemaining  int
 	lastCiphertext bool
+	sawAppData     bool
 	invalid        bool
 }
 
@@ -53,6 +54,9 @@ func (r *visionTLSRecords) scan(data []byte, direct bool) (complete int) {
 				r.header[1] != 3 || r.header[2] > 3 || size > (1<<14)+2048 {
 				r.invalid = true
 				break
+			}
+			if r.header[0] == 0x17 && r.header[1] == 0x03 && r.header[2] >= 0x01 && r.header[2] <= 0x03 {
+				r.sawAppData = true
 			}
 			r.bodyRemaining = size
 		}

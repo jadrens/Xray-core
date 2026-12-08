@@ -418,10 +418,8 @@ type parsedClientHello struct {
 	compression      []byte
 	extensions       []tlsExtension
 	extBuf           [24]tlsExtension
-	keyShareGroups   []uint16
-	ksBuf            [6]uint16
-	alpn             []string
-	alpnBuf          [4]string
+	keyShareData     []byte
+	alpnData         []byte
 	sni              string
 	sniExtIdx        int
 	echExtIdx        int
@@ -453,13 +451,13 @@ func parseClientKeyShareGroups(data []byte, dst []uint16) []uint16 {
 	return dst
 }
 
-func parseClientALPN(data []byte, dst []string) []string {
+func pickClientALPNBytes(data []byte) []byte {
 	if len(data) < 2 {
-		return dst[:0]
+		return nil
 	}
 	listLen := int(binary.BigEndian.Uint16(data[0:2]))
 	if 2+listLen != len(data) {
-		return dst[:0]
+		return nil
 	}
 	pos := 2
 	for pos < len(data) {
@@ -468,10 +466,13 @@ func parseClientALPN(data []byte, dst []string) []string {
 		if n == 0 || pos+n > len(data) {
 			break
 		}
-		dst = append(dst, string(data[pos:pos+n]))
+		proto := data[pos : pos+n]
+		if string(proto) == "h2" || string(proto) == "http/1.1" {
+			return proto
+		}
 		pos += n
 	}
-	return dst
+	return nil
 }
 
 // hasECHExtension scans a complete single-record TLS ClientHello without allocating.
@@ -656,9 +657,9 @@ func parseClientHello(record []byte) (*parsedClientHello, error) {
 				ch.offersTLS13 = true
 			}
 		case tlsExtKeyShare:
-			ch.keyShareGroups = parseClientKeyShareGroups(data, ch.ksBuf[:0])
+			ch.keyShareData = data
 		case tlsExtALPN:
-			ch.alpn = parseClientALPN(data, ch.alpnBuf[:0])
+			ch.alpnData = data
 		case extPreSharedKey:
 			ch.hasPreSharedKey = true
 		case extEarlyData:
@@ -925,8 +926,8 @@ func MaskECHClientHelloParsed(ch *ParsedClientHello, serverPub *ecdh.PublicKey, 
 
 // MaskECHClientHelloSession masks a pre-parsed TLS 1.3 ClientHello and retains ephemeral keys and
 // derived authentication/Vision material for 0-RTT in-place REALITY upgrade on TLS 1.2 or HRR targets.
-func MaskECHClientHelloSession(ch *ParsedClientHello, serverPub *ecdh.PublicKey, serverPubBytes []byte, salt [32]byte, coverSNI string, target SpliceTarget, now time.Time) (*ECHMaskSession, error) {
-	if ch == nil || serverPub == nil || len(serverPubBytes) != 32 {
+func MaskECHClientHelloSession(chIn *ParsedClientHello, serverPub *ecdh.PublicKey, serverPubBytes []byte, salt [32]byte, coverSNI string, target SpliceTarget, now time.Time) (*ECHMaskSession, error) {
+	if chIn == nil || serverPub == nil || len(serverPubBytes) != 32 {
 		return nil, errors.New("invalid ECH-Splice mask parameters")
 	}
 	if err := validateCoverSNI(coverSNI); err != nil {
@@ -935,9 +936,14 @@ func MaskECHClientHelloSession(ch *ParsedClientHello, serverPub *ecdh.PublicKey,
 	if err := validateTargetHost(target); err != nil {
 		return nil, err
 	}
-	if !ch.offersTLS13 {
+	if !chIn.offersTLS13 {
 		return nil, errors.New("ClientHello does not offer TLS 1.3")
 	}
+	// Clone extension slice so we never mutate caller's *ParsedClientHello.
+	chCopy := *chIn
+	chCopy.extensions = chCopy.extBuf[:0]
+	chCopy.extensions = append(chCopy.extensions, chIn.extensions...)
+	ch := &chCopy
 
 	var origSNI []byte
 	origSNIIdx := int16(ch.sniExtIdx)
@@ -1000,7 +1006,9 @@ func MaskECHClientHelloSession(ch *ParsedClientHello, serverPub *ecdh.PublicKey,
 			copy(ext, pt)
 			pt = ext[:oldLen+padLen]
 		}
-		pt[oldLen] = echCapInPlaceReality
+		if clientOffersCompatibleInPlaceParams(ch) {
+			pt[oldLen] = echCapInPlaceReality
+		}
 	}
 	binary.BigEndian.PutUint16(u16[:], uint16(padLen))
 	pt = append(pt, u16[:]...)
@@ -1060,7 +1068,7 @@ func MaskECHClientHelloSession(ch *ParsedClientHello, serverPub *ecdh.PublicKey,
 	if err != nil {
 		return nil, err
 	}
-	var aadStack [1024]byte
+	var aadStack [2048]byte
 	aad, err := buildECHOuterAADInto(aadStack[:], outer, echDataOffset, targetCTLen)
 	if err != nil {
 		return nil, err
@@ -1071,7 +1079,7 @@ func MaskECHClientHelloSession(ch *ParsedClientHello, serverPub *ecdh.PublicKey,
 		return nil, errors.New("unexpected sealed ciphertext length")
 	}
 
-	upgradeTag, authKey, visionUUID, err := DeriveInPlaceUpgradeMaterial(shared, salt[:], outer[5:])
+	prk, chHash, upgradeTag, err := DeriveInPlaceUpgradeTag(shared, salt[:], outer[5:])
 	if err != nil {
 		return nil, err
 	}
@@ -1080,9 +1088,9 @@ func MaskECHClientHelloSession(ch *ParsedClientHello, serverPub *ecdh.PublicKey,
 		EphPriv:    ephPriv,
 		SharedECH:  shared,
 		Salt:       salt,
+		PRK:        prk,
+		CHHash:     chHash,
 		UpgradeTag: upgradeTag,
-		AuthKey:    authKey,
-		VisionUUID: visionUUID,
 	}, nil
 }
 
@@ -1120,8 +1128,8 @@ type unmaskedECHContext struct {
 	sharedECH             []byte
 	sessionID             []byte
 	cipherSuites          []byte
-	keyShareGroups        []uint16
-	alpn                  []string
+	keyShareData          []byte
+	alpnData              []byte
 	clientSupportsInPlace bool
 	upgradeTag            [16]byte
 	authKey               [32]byte
@@ -1199,7 +1207,7 @@ func unmaskECHClientHelloWithContext(
 	if err != nil {
 		return nil, SpliceTarget{}, nil, err
 	}
-	var aadStack [1024]byte
+	var aadStack [2048]byte
 	aad, err := buildECHOuterAADInto(aadStack[:], raw, ch.echExtDataOffset, payloadLen)
 	if err != nil {
 		return nil, SpliceTarget{}, nil, err
@@ -1308,7 +1316,25 @@ func unmaskECHClientHelloWithContext(
 		return nil, SpliceTarget{}, nil, errors.New("trailing padding length mismatch")
 	}
 
-	clientSupportsInPlace := padLen >= 1 && pt[pos] == echCapInPlaceReality
+	clientSupportsInPlace := padLen >= 1 && (pt[pos]&echCapInPlaceReality) != 0
+
+	// Save outer metadata slices before mutating ch.extensions below; raw itself is never mutated.
+	var echCtx *unmaskedECHContext
+	if clientSupportsInPlace && len(shared) == 32 && len(salt) == 32 && clientOffersCompatibleInPlaceParams(ch) {
+		var saltArr [32]byte
+		copy(saltArr[:], salt)
+		echCtx = &unmaskedECHContext{
+			maskedCH:              raw,
+			salt:                  saltArr,
+			ephPub:                ephPubBytes,
+			sharedECH:             shared,
+			sessionID:             ch.sessionID,
+			cipherSuites:          ch.cipherSuites,
+			keyShareData:          ch.keyShareData,
+			alpnData:              ch.alpnData,
+			clientSupportsInPlace: true,
+		}
+	}
 
 	// Restore ECH extension first so origSNIIdx matches the original extension slice.
 	if hadOrigECH != 0 {
@@ -1344,28 +1370,6 @@ func unmaskECHClientHelloWithContext(
 	checkCH, err := parseClientHello(restored)
 	if err != nil || !checkCH.offersTLS13 {
 		return nil, SpliceTarget{}, nil, errors.New("restored ClientHello failed TLS 1.3 verification")
-	}
-
-	var echCtx *unmaskedECHContext
-	if clientSupportsInPlace && len(shared) == 32 && len(salt) == 32 {
-		if tag, authKey, vUUID, dErr := DeriveInPlaceUpgradeMaterial(shared, salt, raw[5:]); dErr == nil {
-			var saltArr [32]byte
-			copy(saltArr[:], salt)
-			echCtx = &unmaskedECHContext{
-				maskedCH:              append([]byte(nil), raw...),
-				salt:                  saltArr,
-				ephPub:                ephPubBytes,
-				sharedECH:             append([]byte(nil), shared...),
-				sessionID:             append([]byte(nil), ch.sessionID...),
-				cipherSuites:          append([]byte(nil), ch.cipherSuites...),
-				keyShareGroups:        append([]uint16(nil), ch.keyShareGroups...),
-				alpn:                  append([]string(nil), ch.alpn...),
-				clientSupportsInPlace: true,
-				upgradeTag:            tag,
-				authKey:               authKey,
-				visionUUID:            vUUID,
-			}
-		}
 	}
 
 	return restored, target, echCtx, nil
@@ -1876,17 +1880,17 @@ func (h *SpliceHandler) serveSplicedDirect(clientConn net.Conn, origCH []byte, d
 	case shTLS13:
 		// ok
 	case shHRR, shNonTLS13:
-		wrapFn := getInPlaceVisionWrapper()
-		if echCtx != nil && echCtx.clientSupportsInPlace && wrapFn != nil {
-			originSH := append([]byte(nil), shBuf[:shTotal]...)
+		if canUpgradeInPlace(echCtx) {
+			originMB := sliceToMultiBuffer(shBuf[:shTotal])
 			bytespool.Free(shPool)
 			tlsConn, upErr := UpgradeServerInPlaceREALITY(clientConn, echCtx)
 			if upErr != nil {
+				buf.ReleaseMulti(originMB)
 				xrayerrors.LogInfo(context.Background(), "REALITY ECH-Splice: in-place upgrade failed for ", dest, ": ", upErr)
 				return
 			}
 			defer tlsConn.Close()
-			vr, vw := wrapFn(context.Background(), tlsConn, echCtx.visionUUID[:])
+			vr, vw := getInPlaceVisionWrapper()(context.Background(), tlsConn, echCtx.visionUUID[:])
 			xrayerrors.LogInfo(context.Background(), "REALITY ECH-Splice: in-place upgraded ", clientConn.RemoteAddr(), " -> ", dest, " (REALITY+Vision)")
 			t1 := func() error {
 				defer closeWriteOrClose(targetConn)
@@ -1894,7 +1898,7 @@ func (h *SpliceHandler) serveSplicedDirect(clientConn net.Conn, origCH []byte, d
 			}
 			t2 := func() error {
 				defer func() { _ = tlsConn.CloseWrite() }()
-				if wErr := vw.WriteMultiBuffer(sliceToMultiBuffer(originSH)); wErr != nil {
+				if wErr := vw.WriteMultiBuffer(originMB); wErr != nil {
 					return wErr
 				}
 				return buf.Copy(buf.NewReader(targetConn), vw)
@@ -2002,7 +2006,10 @@ type splicePrefixReader struct {
 	readyClosed    atomic.Bool
 	interruptCh    chan struct{}
 	interruptOnce  sync.Once
-	upgradedReader buf.Reader
+	interrupted    atomic.Bool
+	deadlineMu     sync.Mutex
+	upgradedReader atomic.Pointer[buf.Reader]
+	upgradedConn   atomic.Pointer[InPlaceTLS13Conn]
 }
 
 func newSplicePrefixReader(prefix []byte, conn net.Conn) *splicePrefixReader {
@@ -2022,14 +2029,36 @@ func (r *splicePrefixReader) finishReady() {
 	})
 }
 
+func (r *splicePrefixReader) setUpgradedAndFinishReady(vr buf.Reader, tc *InPlaceTLS13Conn) bool {
+	if r.interrupted.Load() {
+		return false
+	}
+	if tc != nil {
+		r.upgradedConn.Store(tc)
+	}
+	r.upgradedReader.Store(&vr)
+	r.finishReady()
+	if r.interrupted.Load() {
+		if tc != nil {
+			tc.Interrupt()
+		}
+		common.Interrupt(vr)
+		return false
+	}
+	return true
+}
+
 func (r *splicePrefixReader) activeReader() buf.Reader {
-	if r.upgradedReader != nil {
-		return r.upgradedReader
+	if p := r.upgradedReader.Load(); p != nil {
+		return *p
 	}
 	return r.rawReader
 }
 
 func (r *splicePrefixReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
+	if r.interrupted.Load() {
+		return nil, io.EOF
+	}
 	if len(r.prefix) > 0 {
 		p := r.prefix
 		r.prefix = nil
@@ -2042,14 +2071,17 @@ func (r *splicePrefixReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 			return nil, io.EOF
 		}
 	}
+	if r.interrupted.Load() {
+		return nil, io.EOF
+	}
 	return r.activeReader().ReadMultiBuffer()
 }
 
 func (r *splicePrefixReader) HasBuffered() bool {
-	if len(r.prefix) > 0 || !r.readyClosed.Load() {
+	if len(r.prefix) > 0 || !r.readyClosed.Load() || r.interrupted.Load() {
 		return true
 	}
-	if r.upgradedReader != nil {
+	if r.upgradedReader.Load() != nil {
 		// Upgraded connections never splice.
 		return true
 	}
@@ -2060,6 +2092,9 @@ func (r *splicePrefixReader) HasBuffered() bool {
 }
 
 func (r *splicePrefixReader) ReadMultiBufferTimeout(timeout time.Duration) (buf.MultiBuffer, error) {
+	if r.interrupted.Load() {
+		return nil, io.EOF
+	}
 	if len(r.prefix) > 0 {
 		return r.ReadMultiBuffer()
 	}
@@ -2083,16 +2118,38 @@ func (r *splicePrefixReader) ReadMultiBufferTimeout(timeout time.Duration) (buf.
 			}
 		}
 	}
+	if r.interrupted.Load() {
+		return nil, io.EOF
+	}
 	ar := r.activeReader()
 	if tr, ok := ar.(buf.TimeoutReader); ok {
 		return tr.ReadMultiBufferTimeout(timeout)
 	}
-	if r.conn != nil && timeout > 0 {
-		_ = r.conn.SetReadDeadline(time.Now().Add(timeout))
-		defer func() { _ = r.conn.SetReadDeadline(time.Time{}) }()
+	var dlConn stdnet.Conn = r.conn
+	if tc := r.upgradedConn.Load(); tc != nil {
+		dlConn = tc
+	}
+	if dlConn != nil && timeout > 0 {
+		r.deadlineMu.Lock()
+		if r.interrupted.Load() {
+			r.deadlineMu.Unlock()
+			return nil, io.EOF
+		}
+		_ = dlConn.SetReadDeadline(time.Now().Add(timeout))
+		r.deadlineMu.Unlock()
+		defer func() {
+			r.deadlineMu.Lock()
+			if !r.interrupted.Load() {
+				_ = dlConn.SetReadDeadline(time.Time{})
+			}
+			r.deadlineMu.Unlock()
+		}()
 	}
 	mb, err := ar.ReadMultiBuffer()
 	if err != nil {
+		if r.interrupted.Load() {
+			return nil, io.EOF
+		}
 		var ne stdnet.Error
 		if errors.As(err, &ne) && ne.Timeout() {
 			return nil, buf.ErrReadTimeout
@@ -2102,11 +2159,20 @@ func (r *splicePrefixReader) ReadMultiBufferTimeout(timeout time.Duration) (buf.
 }
 
 func (r *splicePrefixReader) Interrupt() {
+	r.interrupted.Store(true)
 	r.interruptOnce.Do(func() {
 		if r.interruptCh != nil {
 			close(r.interruptCh)
 		}
 	})
+	r.deadlineMu.Lock()
+	defer r.deadlineMu.Unlock()
+	if tc := r.upgradedConn.Load(); tc != nil {
+		tc.Interrupt()
+	}
+	if p := r.upgradedReader.Load(); p != nil {
+		common.Interrupt(*p)
+	}
 	common.Interrupt(r.rawReader)
 	if r.conn != nil {
 		_ = r.conn.SetReadDeadline(time.Unix(1, 0))
@@ -2125,10 +2191,21 @@ type spliceGateWriter struct {
 	decided        atomic.Bool
 	confirmed      atomic.Bool
 	upgraded       atomic.Bool
+	interrupted    atomic.Bool
 	upgradedMu     sync.Mutex
 	upgradedConn   *InPlaceTLS13Conn
 	upgradedWriter buf.Writer
 	probeBuf       []byte
+}
+
+func canUpgradeInPlace(echCtx *unmaskedECHContext) bool {
+	if echCtx == nil || !echCtx.clientSupportsInPlace || len(echCtx.sharedECH) != 32 || getInPlaceVisionWrapper() == nil {
+		return false
+	}
+	var ksBuf [8]uint16
+	groups := parseClientKeyShareGroups(echCtx.keyShareData, ksBuf[:0])
+	_, _, ok := pickInPlaceParams(echCtx.cipherSuites, groups)
+	return ok
 }
 
 func newSpliceGateWriter(
@@ -2150,11 +2227,11 @@ func newSpliceGateWriter(
 	}
 	w.timer = time.AfterFunc(probeServerHelloTimeout, func() {
 		if w.decided.CompareAndSwap(false, true) {
-			if w.reader != nil {
-				w.reader.finishReady()
-			}
 			w.cancel()
 			_ = w.clientConn.Close()
+			if w.reader != nil {
+				w.reader.Interrupt()
+			}
 		}
 	})
 	return w
@@ -2168,6 +2245,7 @@ func (w *spliceGateWriter) stopTimer() {
 
 func (w *spliceGateWriter) confirmSpliced() {
 	w.confirmed.Store(true)
+	w.echCtx = nil
 	xrayerrors.LogInfo(context.Background(), "REALITY ECH-Splice: spliced ", w.clientConn.RemoteAddr(), " -> ", w.dest, " (TLS 1.3 confirmed)")
 	if w.inbound != nil {
 		// Set CanSpliceCopy synchronously on responseDone before CopyRawConnIfExist's next iteration,
@@ -2180,14 +2258,24 @@ func (w *spliceGateWriter) confirmSpliced() {
 	}
 }
 
-func (w *spliceGateWriter) tryUpgradeInPlace(originSH []byte) (bool, error) {
+func (w *spliceGateWriter) tryUpgradeInPlaceMB(originMB buf.MultiBuffer) (bool, error) {
+	echCtx := w.echCtx
 	wrapFn := getInPlaceVisionWrapper()
-	if w.echCtx == nil || !w.echCtx.clientSupportsInPlace || wrapFn == nil {
+	if !canUpgradeInPlace(echCtx) || wrapFn == nil {
+		buf.ReleaseMulti(originMB)
 		return false, nil
 	}
-	_ = w.clientConn.SetDeadline(time.Time{})
-	tlsConn, err := UpgradeServerInPlaceREALITY(w.clientConn, w.echCtx)
+	if w.interrupted.Load() {
+		buf.ReleaseMulti(originMB)
+		return true, stdnet.ErrClosed
+	}
+	if !w.interrupted.Load() {
+		_ = w.clientConn.SetWriteDeadline(time.Time{})
+	}
+	tlsConn, err := upgradeServerInPlaceREALITYCore(w.clientConn, echCtx, true)
+	w.echCtx = nil
 	if err != nil {
+		buf.ReleaseMulti(originMB)
 		xrayerrors.LogInfo(context.Background(), "REALITY ECH-Splice: in-place upgrade handshake failed for ", w.dest, ": ", err)
 		if w.reader != nil {
 			w.reader.finishReady()
@@ -2196,7 +2284,16 @@ func (w *spliceGateWriter) tryUpgradeInPlace(originSH []byte) (bool, error) {
 		_ = w.clientConn.Close()
 		return true, err
 	}
-	vr, vw := wrapFn(context.Background(), tlsConn, w.echCtx.visionUUID[:])
+	if w.interrupted.Load() {
+		buf.ReleaseMulti(originMB)
+		if w.reader != nil {
+			w.reader.finishReady()
+		}
+		w.cancel()
+		_ = tlsConn.Close()
+		return true, stdnet.ErrClosed
+	}
+	vr, vw := wrapFn(context.Background(), tlsConn, echCtx.visionUUID[:])
 	if w.inbound != nil {
 		w.inbound.CanSpliceCopy = 3
 	}
@@ -2205,12 +2302,14 @@ func (w *spliceGateWriter) tryUpgradeInPlace(originSH []byte) (bool, error) {
 	w.upgradedWriter = vw
 	w.upgradedMu.Unlock()
 	w.upgraded.Store(true)
-	if w.reader != nil {
-		w.reader.upgradedReader = vr
-		w.reader.finishReady()
+	if w.reader != nil && !w.reader.setUpgradedAndFinishReady(vr, tlsConn) {
+		buf.ReleaseMulti(originMB)
+		w.cancel()
+		_ = tlsConn.Close()
+		return true, stdnet.ErrClosed
 	}
-	// Emit 0.5-RTT origin ServerHello+Cert inside Vision immediately after ServerFinished.
-	if wErr := vw.WriteMultiBuffer(sliceToMultiBuffer(originSH)); wErr != nil {
+	// Emit 0.5-RTT origin ServerHello+Cert inside Vision coalesced with pending ServerHello..ServerFinished flight.
+	if wErr := vw.WriteMultiBuffer(originMB); wErr != nil {
 		w.cancel()
 		_ = tlsConn.Close()
 		return true, wErr
@@ -2240,8 +2339,11 @@ func (w *spliceGateWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 				return io.ErrClosedPipe
 			}
 			w.stopTimer()
-			_ = w.clientConn.SetDeadline(time.Time{})
+			if !w.interrupted.Load() {
+				_ = w.clientConn.SetWriteDeadline(time.Time{})
+			}
 			if err := w.rawWriter.WriteMultiBuffer(mb); err != nil {
+				w.echCtx = nil
 				if w.reader != nil {
 					w.reader.finishReady()
 				}
@@ -2251,21 +2353,17 @@ func (w *spliceGateWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 			w.confirmSpliced()
 			return nil
 		}
-		if kind == shHRR || kind == shNonTLS13 {
-			wrapFn := getInPlaceVisionWrapper()
-			if w.echCtx != nil && w.echCtx.clientSupportsInPlace && wrapFn != nil {
-				if !w.decided.CompareAndSwap(false, true) {
-					buf.ReleaseMulti(mb)
-					return io.ErrClosedPipe
-				}
-				w.stopTimer()
-				originSH := append([]byte(nil), mb[0].Bytes()...)
+		if (kind == shHRR || kind == shNonTLS13) && canUpgradeInPlace(w.echCtx) {
+			if !w.decided.CompareAndSwap(false, true) {
 				buf.ReleaseMulti(mb)
-				if _, upErr := w.tryUpgradeInPlace(originSH); upErr != nil {
-					return upErr
-				}
-				return nil
+				return io.ErrClosedPipe
 			}
+			w.stopTimer()
+			handled, upErr := w.tryUpgradeInPlaceMB(mb)
+			if !handled {
+				return io.ErrClosedPipe
+			}
+			return upErr
 		}
 	}
 
@@ -2293,10 +2391,13 @@ func (w *spliceGateWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 
 	switch kind {
 	case shTLS13:
-		_ = w.clientConn.SetDeadline(time.Time{})
+		if !w.interrupted.Load() {
+			_ = w.clientConn.SetWriteDeadline(time.Time{})
+		}
 		payload := w.probeBuf
 		w.probeBuf = nil
 		if _, err := writeAll(w.clientConn, payload); err != nil {
+			w.echCtx = nil
 			if w.reader != nil {
 				w.reader.finishReady()
 			}
@@ -2308,9 +2409,12 @@ func (w *spliceGateWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	case shHRR, shNonTLS13:
 		payload := w.probeBuf
 		w.probeBuf = nil
-		if handled, upErr := w.tryUpgradeInPlace(payload); handled {
-			return upErr
+		if canUpgradeInPlace(w.echCtx) {
+			if handled, upErr := w.tryUpgradeInPlaceMB(sliceToMultiBuffer(payload)); handled {
+				return upErr
+			}
 		}
+		w.echCtx = nil
 		if w.reader != nil {
 			w.reader.finishReady()
 		}
@@ -2325,6 +2429,7 @@ func (w *spliceGateWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 		return io.ErrClosedPipe
 	case shAlert:
 		w.probeBuf = nil
+		w.echCtx = nil
 		if w.reader != nil {
 			w.reader.finishReady()
 		}
@@ -2334,6 +2439,7 @@ func (w *spliceGateWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 		return io.ErrClosedPipe
 	default:
 		w.probeBuf = nil
+		w.echCtx = nil
 		if w.reader != nil {
 			w.reader.finishReady()
 		}
@@ -2357,11 +2463,9 @@ func (w *spliceGateWriter) closeConnection() {
 }
 
 func (w *spliceGateWriter) Close() error {
-	if w.decided.CompareAndSwap(false, true) {
+	wasUndecided := w.decided.CompareAndSwap(false, true)
+	if wasUndecided {
 		w.stopTimer()
-		if w.reader != nil {
-			w.reader.finishReady()
-		}
 	}
 	if w.upgraded.Load() {
 		w.upgradedMu.Lock()
@@ -2376,6 +2480,9 @@ func (w *spliceGateWriter) Close() error {
 	if !w.confirmed.Load() {
 		w.cancel()
 		_ = w.clientConn.Close()
+		if wasUndecided && w.reader != nil {
+			w.reader.Interrupt()
+		}
 		return nil
 	}
 	closeWriteOrClose(w.clientConn)
@@ -2383,8 +2490,17 @@ func (w *spliceGateWriter) Close() error {
 }
 
 func (w *spliceGateWriter) Interrupt() {
+	w.interrupted.Store(true)
 	if w.decided.CompareAndSwap(false, true) {
 		w.stopTimer()
+	}
+	if w.upgraded.Load() {
+		w.upgradedMu.Lock()
+		tc := w.upgradedConn
+		w.upgradedMu.Unlock()
+		if tc != nil {
+			tc.Interrupt()
+		}
 	}
 	if w.reader != nil {
 		w.reader.Interrupt()

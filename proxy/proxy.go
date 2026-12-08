@@ -231,18 +231,21 @@ func (w *VisionReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 	}
 
 	var withinPaddingBuffers *bool
+	var remainingCommand *int32
 	var remainingContent *int32
 	var remainingPadding *int32
 	var currentCommand *int
 	var switchToDirectCopy *bool
 	if w.isUplink {
 		withinPaddingBuffers = &w.trafficState.Inbound.WithinPaddingBuffers
+		remainingCommand = &w.trafficState.Inbound.RemainingCommand
 		remainingContent = &w.trafficState.Inbound.RemainingContent
 		remainingPadding = &w.trafficState.Inbound.RemainingPadding
 		currentCommand = &w.trafficState.Inbound.CurrentCommand
 		switchToDirectCopy = &w.trafficState.Inbound.UplinkReaderDirectCopy
 	} else {
 		withinPaddingBuffers = &w.trafficState.Outbound.WithinPaddingBuffers
+		remainingCommand = &w.trafficState.Outbound.RemainingCommand
 		remainingContent = &w.trafficState.Outbound.RemainingContent
 		remainingPadding = &w.trafficState.Outbound.RemainingPadding
 		currentCommand = &w.trafficState.Outbound.CurrentCommand
@@ -294,12 +297,16 @@ func (w *VisionReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 			buf.ReleaseMulti(buffer)
 			return nil, w.rejectDirectUplink(errVisionDirectBoundary)
 		}
-		if *remainingContent > 0 || *remainingPadding > 0 || *currentCommand == 0 ||
+		if *remainingCommand > 0 || *remainingContent > 0 || *remainingPadding > 0 || *currentCommand == 0 ||
 			(records != nil && *currentCommand == int(CommandPaddingDirect) && !directEnded) {
 			*withinPaddingBuffers = true
 		} else if *currentCommand == 1 {
 			*withinPaddingBuffers = false
 		} else if *currentCommand == 2 {
+			if w.trafficState.DisableXtls || w.input == nil || w.rawInput == nil {
+				buf.ReleaseMulti(buffer)
+				return nil, errors.New("vision: direct copy rejected when XTLS is disabled")
+			}
 			*withinPaddingBuffers = false
 			*switchToDirectCopy = true
 		} else {
@@ -312,24 +319,28 @@ func (w *VisionReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 
 	if *switchToDirectCopy {
 		// XTLS Vision processes TLS-like conn's input and rawInput
-		if w.input.Len() > 0 {
-			if inputBuffer, err := buf.ReadFrom(w.input); err == nil && !inputBuffer.IsEmpty() {
-				buffer, _ = buf.MergeMulti(buffer, inputBuffer)
-			}
-		}
-		*w.input = bytes.Reader{} // release memory
-		w.input = nil
-
-		var rawBuffer buf.MultiBuffer
-		if raw := *w.rawInput; raw != nil {
-			if raw.Len() > 0 {
-				if rawInputBuffer, err := buf.ReadFrom(raw); err == nil && !rawInputBuffer.IsEmpty() {
-					rawBuffer = rawInputBuffer
+		if w.input != nil {
+			if w.input.Len() > 0 {
+				if inputBuffer, err := buf.ReadFrom(w.input); err == nil && !inputBuffer.IsEmpty() {
+					buffer, _ = buf.MergeMulti(buffer, inputBuffer)
 				}
 			}
-			// *raw = bytes.Buffer{} // may not be suitable for Go 1.27.3+
+			*w.input = bytes.Reader{} // release memory
+			w.input = nil
 		}
-		w.rawInput = nil
+
+		var rawBuffer buf.MultiBuffer
+		if w.rawInput != nil {
+			if raw := *w.rawInput; raw != nil {
+				if raw.Len() > 0 {
+					if rawInputBuffer, err := buf.ReadFrom(raw); err == nil && !rawInputBuffer.IsEmpty() {
+						rawBuffer = rawInputBuffer
+					}
+				}
+				// *raw = bytes.Buffer{} // may not be suitable for Go 1.27.3+
+			}
+			w.rawInput = nil
+		}
 
 		if inbound := session.InboundFromContext(w.ctx); inbound != nil && inbound.Conn != nil {
 			// if w.isUplink && inbound.CanSpliceCopy == 2 { // TODO: enable uplink splice
@@ -436,11 +447,13 @@ func (w *VisionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 			}
 			canDirect := w.trafficState.EnableXtls && !mb.IsEmpty() && w.records.atCiphertextBoundary()
 			isComplete := !w.trafficState.EnableXtls && w.trafficState.IsTLS && !mb.IsEmpty() && IsCompleteRecord(mb)
+			endPadding := !w.trafficState.EnableXtls && w.trafficState.IsTLS && !mb.IsEmpty() && (w.records.sawAppData || w.records.invalid)
 			longPadding := w.trafficState.IsTLS
 			var finalCmd byte = CommandPaddingContinue
 			if canDirect {
 				finalCmd = CommandPaddingDirect
-			} else if (isComplete && w.trafficState.IsTLS && mb[0].Len() >= 6 && bytes.Equal(TlsApplicationDataStart, mb[0].BytesTo(3))) ||
+			} else if endPadding ||
+				(isComplete && w.trafficState.IsTLS && mb[0].Len() >= 6 && bytes.Equal(TlsApplicationDataStart, mb[0].BytesTo(3))) ||
 				(!w.trafficState.IsTLS12orAbove && w.trafficState.NumberOfPacketToFilter <= 1) {
 				finalCmd = CommandPaddingEnd
 			}
@@ -451,7 +464,7 @@ func (w *VisionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 			} else {
 				mb = ReshapeMultiBuffer(w.ctx, mb)
 				for i, b := range mb {
-					if canDirect || (isComplete && w.trafficState.IsTLS && b.Len() >= 6 && bytes.Equal(TlsApplicationDataStart, b.BytesTo(3))) {
+					if canDirect || endPadding || (isComplete && w.trafficState.IsTLS && b.Len() >= 6 && bytes.Equal(TlsApplicationDataStart, b.BytesTo(3))) {
 						var command byte = CommandPaddingContinue
 						if i == len(mb)-1 {
 							command = CommandPaddingEnd

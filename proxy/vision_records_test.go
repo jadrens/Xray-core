@@ -266,3 +266,104 @@ func TestRealityVisionKeepsNonTLSWithoutDirect(t *testing.T) {
 	requireVisionRead(t, r, payload, nil)
 	requireVisionRead(t, r, nil, io.EOF)
 }
+
+func TestInPlaceVisionRejectsDirectAndTerminatesPaddingOnEdgeCases(t *testing.T) {
+	// 1. VisionReader with DisableXtls=true and nil input/rawInput must reject CommandPaddingDirect cleanly (no panic).
+	uid := []byte("0123456789abcdef")
+	ts := NewTrafficState(uid)
+	ts.DisableXtls = true
+	ts.EnableXtls = false
+	ts.IsTLS = true
+	ts.IsTLS12orAbove = true
+	ts.NumberOfPacketToFilter = 1
+	var inC buf.MultiBufferContainer
+	_ = inC.WriteMultiBuffer(buf.MergeBytes(nil, append(append([]byte(nil), uid...), visionTestFrame(CommandPaddingDirect, visionTestRecord(23, 3, 24))...)))
+	r := NewVisionReader(&inC, ts, true, context.Background(), nil, nil, nil, nil)
+	if mb, err := r.ReadMultiBuffer(); err == nil {
+		buf.ReleaseMulti(mb)
+		t.Fatal("expected VisionReader with DisableXtls=true to reject CommandPaddingDirect")
+	}
+
+	// 2. VisionWriter with DisableXtls=true MUST emit CommandPaddingEnd for TLS 1.0, coalesced CCS+AppData, >8KB split, and non-TLS.
+	cases := []struct {
+		name    string
+		payload []byte
+	}{
+		{"TLS10AppData", visionTestRecord(23, 1, 32)},
+		{"CoalescedCCSAndAppData", append(visionTestRecord(20, 3, 1), visionTestRecord(23, 3, 32)...)},
+		{"LargeSplitTLS12AppData", visionTestRecord(23, 3, 9500)[:8100]},
+		{"NonTLSFallback", []byte("HTTP/1.1 400 Bad Request\r\n\r\n")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st := NewTrafficState(uid)
+			st.DisableXtls = true
+			st.EnableXtls = false
+			st.IsTLS = true
+			st.IsTLS12orAbove = true
+			st.NumberOfPacketToFilter = 0
+			var outC buf.MultiBufferContainer
+			w := NewVisionWriter(&outC, st, true, context.Background(), nil, nil, nil)
+			if err := w.WriteMultiBuffer(buf.MergeBytes(nil, tc.payload)); err != nil {
+				t.Fatalf("WriteMultiBuffer: %v", err)
+			}
+			if st.Outbound.IsPadding {
+				t.Fatalf("%s: expected Vision padding to terminate with CommandPaddingEnd", tc.name)
+			}
+			mb, err := outC.ReadMultiBuffer()
+			if err != nil || mb.IsEmpty() {
+				t.Fatalf("read output: %v", err)
+			}
+			buf.ReleaseMulti(mb)
+		})
+	}
+}
+
+func TestVisionReaderSplitHeaderAcrossReads(t *testing.T) {
+	uid := []byte("0123456789abcdef")
+	ts := NewTrafficState(uid)
+	ts.DisableXtls = true
+	ts.EnableXtls = false
+	ts.IsTLS = true
+	ts.IsTLS12orAbove = true
+	ts.NumberOfPacketToFilter = 1
+
+	firstPayload := []byte("chunk-one")
+	secondPayload := []byte("chunk-two")
+	f0 := append(append([]byte(nil), uid...), visionTestFrame(CommandPaddingContinue, firstPayload)...)
+	f1 := []byte{CommandPaddingEnd, 0, byte(len(secondPayload)), 0, 5}
+	f1 = append(f1, secondPayload...)
+	f1 = append(f1, []byte{0xaa, 0xbb, 0xcc, 0xdd, 0xee}...)
+	tail := []byte("raw-after-padding-end")
+
+	protected := []buf.MultiBuffer{
+		buf.MergeBytes(nil, f0),
+		buf.MergeBytes(nil, f1[:1]),  // split right after CommandPaddingEnd command byte
+		buf.MergeBytes(nil, f1[1:3]), // split mid-length header
+		buf.MergeBytes(nil, f1[3:]),
+		buf.MergeBytes(nil, tail),
+	}
+	source := &visionTestReader{reads: protected}
+	defer func() {
+		for _, mb := range protected {
+			buf.ReleaseMulti(mb)
+		}
+	}()
+	r := NewVisionReader(source, ts, false, context.Background(), nil, nil, nil, nil)
+
+	requireVisionRead(t, r, firstPayload, nil)
+	requireVisionRead(t, r, nil, nil)
+	if !ts.Outbound.WithinPaddingBuffers {
+		t.Fatal("expected WithinPaddingBuffers to stay true after split 1-byte CommandPaddingEnd header")
+	}
+	requireVisionRead(t, r, nil, nil)
+	if !ts.Outbound.WithinPaddingBuffers {
+		t.Fatal("expected WithinPaddingBuffers to stay true after partial 3-byte CommandPaddingEnd header")
+	}
+	requireVisionRead(t, r, secondPayload, nil)
+	if ts.Outbound.WithinPaddingBuffers {
+		t.Fatal("expected WithinPaddingBuffers to become false after complete CommandPaddingEnd frame")
+	}
+	requireVisionRead(t, r, tail, nil)
+	requireVisionRead(t, r, nil, io.EOF)
+}

@@ -360,33 +360,51 @@ type postSHInspectWriter struct {
 	ctx     context.Context
 	raw     buf.Writer
 	cb      *echCircuitBreaker
+	settled atomic.Bool
+	mu      sync.Mutex
 	tracker postSHTracker
 }
 
 func (w *postSHInspectWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
-	if !w.tracker.settled && w.cb != nil {
-		for _, b := range mb {
-			if b.Len() == 0 {
-				continue
-			}
-			settledNow, isFailure := w.tracker.feed(b.Bytes())
-			if settledNow {
-				if isFailure {
-					if opened, openFor := w.cb.recordFailure(time.Now()); opened {
-						errors.LogWarning(w.ctx, "REALITY ECH-Splice: post-ServerHello fatal TLS alert (possible config/secret mismatch or cover-site hijack); opening circuit breaker for ", openFor)
-					}
-				} else {
-					w.cb.recordSuccess()
+	if !w.settled.Load() && w.cb != nil {
+		w.mu.Lock()
+		if !w.tracker.settled {
+			for _, b := range mb {
+				if b.Len() == 0 {
+					continue
 				}
-				break
+				settledNow, isFailure := w.tracker.feed(b.Bytes())
+				if settledNow {
+					w.settled.Store(true)
+					w.mu.Unlock()
+					if isFailure {
+						if opened, openFor := w.cb.recordFailure(time.Now()); opened {
+							errors.LogWarning(w.ctx, "REALITY ECH-Splice: post-ServerHello fatal TLS alert (possible config/secret mismatch or cover-site hijack); opening circuit breaker for ", openFor)
+						}
+					} else {
+						w.cb.recordSuccess()
+					}
+					goto doWrite
+				}
 			}
 		}
+		w.mu.Unlock()
 	}
+doWrite:
 	return w.raw.WriteMultiBuffer(mb)
 }
 
 func (w *postSHInspectWriter) checkTeardown(now time.Time) {
-	if w.cb != nil && w.tracker.onTeardown(now) {
+	if w.cb == nil || w.settled.Load() {
+		return
+	}
+	w.mu.Lock()
+	fail := w.tracker.onTeardown(now)
+	if w.tracker.settled {
+		w.settled.Store(true)
+	}
+	w.mu.Unlock()
+	if fail {
 		if opened, openFor := w.cb.recordFailure(now); opened {
 			errors.LogWarning(w.ctx, "REALITY ECH-Splice: post-ServerHello early teardown (possible config/secret mismatch or cover-site hijack); opening circuit breaker for ", openFor)
 		}
@@ -696,32 +714,37 @@ func (h *Handler) tryProcessECHSplice(
 	_ = rawConn.SetWriteDeadline(time.Time{})
 
 	shBytes, kind, shErr := reality.ReadSpliceServerHello(rawConn, clientSpliceProbeTimeout)
-	stopProbeCancel()
 
 	switch kind {
 	case reality.SHTLS13:
 		if ctx.Err() != nil {
+			stopProbeCancel()
 			_ = rawConn.Close()
 			return true, nil, false, false, ctx.Err()
 		}
-		h.echSplice.skipSplice.clear(resolvedDest)
 		if matched, shRecLen := reality.MatchInPlaceUpgradeTag(shBytes, sess.UpgradeTag); matched {
-			return h.runInPlaceUpgraded(ctx, link, rawConn, sess, shBytes, shRecLen, trailing, hitEOF, resolvedDest, rec, ob, sessionPolicy)
+			return h.runInPlaceUpgraded(ctx, stopProbeCancel, link, rawConn, sess, shBytes, shRecLen, firstBuf, trailing, hitEOF, resolvedDest, rec, ob, sessionPolicy)
 		}
+		h.echSplice.skipSplice.clear(resolvedDest)
 		// Spliced TLS 1.3 confirmed: flush any trailing post-ClientHello bytes raw before relaying.
 		if len(trailing) > 0 {
+			_ = rawConn.SetWriteDeadline(time.Now().Add(clientSpliceWriteTimeout))
 			if wErr := writeAllBytes(rawConn, trailing); wErr != nil {
+				stopProbeCancel()
 				_ = rawConn.Close()
 				return true, nil, false, false, wErr
 			}
 		}
+		stopProbeCancel()
 	case reality.SHHRR, reality.SHAlert:
+		stopProbeCancel()
 		_ = rawConn.Close()
 		if ctx.Err() != nil {
 			return true, nil, false, false, ctx.Err()
 		}
 		return false, newPrefixMultiBufferReader(firstBuf, link.Reader, hitEOF), false, false, nil
 	case reality.SHNonTLS13:
+		stopProbeCancel()
 		_ = rawConn.Close()
 		if ctx.Err() != nil {
 			return true, nil, false, false, ctx.Err()
@@ -729,6 +752,7 @@ func (h *Handler) tryProcessECHSplice(
 		h.echSplice.nonTLS13.mark(resolvedDest, time.Now())
 		return false, newPrefixMultiBufferReader(firstBuf, link.Reader, hitEOF), true, false, nil
 	default:
+		stopProbeCancel()
 		_ = rawConn.Close()
 		if ctx.Err() != nil {
 			return true, nil, false, false, ctx.Err()
@@ -773,10 +797,7 @@ func (h *Handler) tryProcessECHSplice(
 		_ = rawConn.Close()
 	}()
 
-	uplinkReader := link.Reader
-	if hitEOF {
-		uplinkReader = newPrefixMultiBufferReader(nil, link.Reader, true)
-	}
+	uplinkReader := newPrefixMultiBufferReader(nil, link.Reader, hitEOF)
 
 	var downlinkDone atomic.Bool
 	uplinkWriter := &postSHInspectWriter{
@@ -792,14 +813,16 @@ func (h *Handler) tryProcessECHSplice(
 		defer timer.SetTimeout(sessionPolicy.Timeouts.DownlinkOnly)
 		if (runtime.GOOS == "linux" || runtime.GOOS == "android") && !hitEOF && proxy.IsRAWTransportWithoutSecurity(rawConn) {
 			inbound := session.InboundFromContext(ctx)
-			if inbound != nil && inbound.Conn != nil && inbound.CanSpliceCopy != 3 {
+			if inbound != nil && inbound.Conn != nil && proxy.IsRAWTransportWithoutSecurity(inbound.Conn) &&
+				((inbound.Name != "reality-ech-splice" && inbound.CanSpliceCopy == 1) ||
+					(inbound.Name == "reality-ech-splice" && inbound.ECHSpliceConfirmed.Load())) {
 				if hb, ok := uplinkReader.(interface{ HasBuffered() bool }); ok {
 					clientRaw, clientReadCounter, _ := proxy.UnwrapRawConn(inbound.Conn)
 					targetRaw, _, targetWriteCounter := proxy.UnwrapRawConn(rawConn)
 					if _, clientOK := clientRaw.(*stdnet.TCPConn); clientOK {
 						if targetTCP, targetOK := targetRaw.(*stdnet.TCPConn); targetOK {
 							for {
-								if uplinkWriter.tracker.settled && !hb.HasBuffered() {
+								if uplinkWriter.settled.Load() && !hb.HasBuffered() {
 									errors.LogDebug(ctx, "client ECH-Splice uplink splice")
 									timer.SetTimeout(24 * time.Hour)
 									if inbound.Timer != nil {
@@ -889,11 +912,13 @@ func (h *Handler) tryProcessECHSplice(
 
 func (h *Handler) runInPlaceUpgraded(
 	ctx context.Context,
+	stopProbeCancel func() bool,
 	link *transport.Link,
 	rawConn stat.Connection,
 	sess *reality.ECHMaskSession,
 	shBytes []byte,
 	shRecLen int,
+	firstBuf []byte,
 	trailing []byte,
 	hitEOF bool,
 	resolvedDest net.Destination,
@@ -901,11 +926,14 @@ func (h *Handler) runInPlaceUpgraded(
 	ob *session.Outbound,
 	sessionPolicy policy.Session,
 ) (bool, buf.Reader, bool, bool, error) {
-	prefixed := reality.NewPrefixConn(rawConn, shBytes[shRecLen:])
-	tlsConn, err := reality.UpgradeClientInPlaceREALITY(prefixed, sess, shBytes[:shRecLen], clientSpliceProbeTimeout)
+	tlsConn, err := reality.UpgradeClientInPlaceREALITY(rawConn, shBytes[shRecLen:], sess, shBytes[:shRecLen], clientSpliceProbeTimeout)
+	stopProbeCancel()
 	if err != nil {
 		_ = rawConn.Close()
-		return true, nil, false, false, errors.New("REALITY ECH-Splice client in-place upgrade failed").Base(err)
+		if ctx.Err() != nil {
+			return true, nil, false, false, ctx.Err()
+		}
+		return false, newPrefixMultiBufferReader(firstBuf, link.Reader, hitEOF), false, false, nil
 	}
 	h.echSplice.cb.recordSuccess()
 	h.echSplice.skipSplice.clear(resolvedDest)
@@ -922,13 +950,6 @@ func (h *Handler) runInPlaceUpgraded(
 
 	visionReader := proxy.NewVisionReader(buf.NewReader(tlsConn), trafficState, false, ctx, tlsConn, nil, nil, ob)
 	visionWriter := proxy.NewVisionWriter(buf.NewWriter(tlsConn), trafficState, true, ctx, tlsConn, ob, nil)
-
-	if len(trailing) > 0 {
-		if wErr := visionWriter.WriteMultiBuffer(bytesToMultiBuffer(trailing)); wErr != nil {
-			_ = tlsConn.Close()
-			return true, nil, false, false, wErr
-		}
-	}
 
 	var newCtx context.Context
 	var newCancel context.CancelFunc
@@ -954,10 +975,7 @@ func (h *Handler) runInPlaceUpgraded(
 		_ = tlsConn.Close()
 	}()
 
-	uplinkReader := link.Reader
-	if hitEOF {
-		uplinkReader = newPrefixMultiBufferReader(nil, link.Reader, true)
-	}
+	uplinkReader := newPrefixMultiBufferReader(trailing, link.Reader, hitEOF)
 
 	var downlinkDone atomic.Bool
 	uplink := func() error {

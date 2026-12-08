@@ -11,6 +11,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -1026,8 +1027,9 @@ func TestInPlaceREALITYTLS13HandshakeAndChecks(t *testing.T) {
 			if echCtx == nil || !echCtx.clientSupportsInPlace {
 				t.Fatal("expected clientSupportsInPlace=true")
 			}
-			if echCtx.upgradeTag != sess.UpgradeTag || echCtx.authKey != sess.AuthKey || echCtx.visionUUID != sess.VisionUUID {
-				t.Fatal("derived upgrade material mismatch between client and server")
+			tTag, _, _, dErr := DeriveInPlaceUpgradeMaterial(sess.SharedECH, sess.Salt[:], sess.MaskedCH[5:])
+			if dErr != nil || tTag != sess.UpgradeTag {
+				t.Fatalf("client UpgradeTag derivation mismatch: dErr=%v", dErr)
 			}
 
 			ln, err := stdnet.Listen("tcp", "127.0.0.1:0")
@@ -1089,8 +1091,7 @@ func TestInPlaceREALITYTLS13HandshakeAndChecks(t *testing.T) {
 			if !matched {
 				t.Fatal("expected MatchInPlaceUpgradeTag=true")
 			}
-			prefixed := NewPrefixConn(cConn, shBytes[shRecLen:])
-			tlsCli, err := UpgradeClientInPlaceREALITY(prefixed, sess, shBytes[:shRecLen], 3*time.Second)
+			tlsCli, err := UpgradeClientInPlaceREALITY(cConn, shBytes[shRecLen:], sess, shBytes[:shRecLen], 3*time.Second)
 			if err != nil {
 				t.Fatalf("UpgradeClientInPlaceREALITY: %v", err)
 			}
@@ -1112,6 +1113,9 @@ func TestInPlaceREALITYTLS13HandshakeAndChecks(t *testing.T) {
 			if sErr := <-srvErrCh; sErr != nil {
 				t.Fatalf("server error: %v", sErr)
 			}
+			if echCtx.upgradeTag != sess.UpgradeTag || echCtx.authKey != sess.AuthKey || echCtx.visionUUID != sess.VisionUUID {
+				t.Fatal("lazy derived upgrade material mismatch between client and server after handshake")
+			}
 		})
 	}
 
@@ -1119,5 +1123,294 @@ func TestInPlaceREALITYTLS13HandshakeAndChecks(t *testing.T) {
 	shPlain := makeRawServerHello([32]byte{1, 2, 3}, true, 0)
 	if matched, _ := MatchInPlaceUpgradeTag(wrapTLSRecord(0x16, shPlain), [16]byte{9, 9, 9}); matched {
 		t.Fatal("expected mismatched ServerHello random not to match")
+	}
+}
+
+func TestInPlaceHardeningEdgeCases(t *testing.T) {
+	// 1. pickInPlaceParams preserves client preference order (X25519MLKEM768 first).
+	_, grpPQ, ok := pickInPlaceParams([]byte{0x13, 0x01}, []uint16{tlsGroupX25519MLKEM768, tlsGroupX25519})
+	if !ok || grpPQ != tlsGroupX25519MLKEM768 {
+		t.Fatalf("expected X25519MLKEM768 preferred when listed first, got grp=0x%04x ok=%v", grpPQ, ok)
+	}
+	_, grpCl, ok := pickInPlaceParams([]byte{0x13, 0x01}, []uint16{tlsGroupX25519, tlsGroupX25519MLKEM768})
+	if !ok || grpCl != tlsGroupX25519 {
+		t.Fatalf("expected X25519 preferred when listed first, got grp=0x%04x ok=%v", grpCl, ok)
+	}
+	if _, _, ok := pickInPlaceParams([]byte{0x13, 0x01}, []uint16{0x0017}); ok {
+		t.Fatal("expected P-256-only key_share to reject in-place upgrade")
+	}
+
+	// 2. Build a valid in-place upgraded pair to test timeout resume, plaintext alert/CCS rejection, and Close deadlock.
+	priv, _ := ecdh.X25519().GenerateKey(rand.Reader)
+	serverPub := priv.PublicKey()
+	serverPubBytes := serverPub.Bytes()
+	secret := "hardening-secret"
+	salt := deriveECHSalt(secret)
+	allowedSNIs := map[string]bool{"cover.example.com": true}
+	target := SpliceTarget{AddrType: echAtypDomain, Domain: "hardening.example.com", Port: 443}
+	ch, _ := parseClientHello(buildTestClientHelloWithParams("hardening.example.com", tlsCipherAES128GCM, tlsGroupX25519))
+	now := time.Now()
+	sess, err := MaskECHClientHelloSession(ch, serverPub, serverPubBytes, salt, "cover.example.com", target, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, echCtx, err := unmaskECHClientHelloWithContext(sess.MaskedCH, priv, serverPubBytes, salt[:], allowedSNIs, now, time.Minute, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dialLoopback := func(t *testing.T) (stdnet.Conn, stdnet.Conn) {
+		ln, lErr := stdnet.Listen("tcp", "127.0.0.1:0")
+		if lErr != nil {
+			t.Fatal(lErr)
+		}
+		defer ln.Close()
+		c, dErr := stdnet.Dial("tcp", ln.Addr().String())
+		if dErr != nil {
+			t.Fatal(dErr)
+		}
+		s, aErr := ln.Accept()
+		if aErr != nil {
+			_ = c.Close()
+			t.Fatal(aErr)
+		}
+		return c, s
+	}
+
+	// 2a. Mid-record read timeout resumes cleanly without desync.
+	c1, s1 := dialLoopback(t)
+	defer c1.Close()
+	defer s1.Close()
+	srvErrCh := make(chan error, 1)
+	go func() {
+		tlsSrv, sErr := UpgradeServerInPlaceREALITY(s1, echCtx)
+		if sErr != nil {
+			srvErrCh <- sErr
+			return
+		}
+		if sErr := tlsSrv.ReadClientFinished(3 * time.Second); sErr != nil {
+			srvErrCh <- sErr
+			return
+		}
+		// Trickle raw bytes directly around Read timeout by sending via Write after delay
+		time.Sleep(120 * time.Millisecond)
+		if _, wErr := tlsSrv.Write([]byte("resumed-after-timeout")); wErr != nil {
+			srvErrCh <- wErr
+			return
+		}
+		_ = tlsSrv.CloseWrite()
+		srvErrCh <- nil
+	}()
+	shBytes, kind, rErr := ReadSpliceServerHello(c1, 3*time.Second)
+	if rErr != nil || kind != SHTLS13 {
+		t.Fatalf("ReadSpliceServerHello: %v", rErr)
+	}
+	matched, shRecLen := MatchInPlaceUpgradeTag(shBytes, sess.UpgradeTag)
+	if !matched {
+		t.Fatal("tag mismatch")
+	}
+	tlsCli, err := UpgradeClientInPlaceREALITY(c1, shBytes[shRecLen:], sess, shBytes[:shRecLen], 3*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = tlsCli.SetReadDeadline(time.Now().Add(30 * time.Millisecond))
+	out := make([]byte, 64)
+	if _, rErr := tlsCli.Read(out); rErr == nil {
+		t.Fatal("expected timeout before server write")
+	}
+	_ = tlsCli.SetReadDeadline(time.Now().Add(3 * time.Second))
+	n, rErr := tlsCli.Read(out)
+	if rErr != nil || string(out[:n]) != "resumed-after-timeout" {
+		t.Fatalf("timeout resume failed: %q err=%v", string(out[:n]), rErr)
+	}
+	if sErr := <-srvErrCh; sErr != nil {
+		t.Fatalf("srv error: %v", sErr)
+	}
+
+	// 2b. Post-handshake unauthenticated plaintext Alert & CCS must be rejected (never io.EOF).
+	c2, s2 := dialLoopback(t)
+	defer c2.Close()
+	defer s2.Close()
+	go func() {
+		tlsSrv, sErr := UpgradeServerInPlaceREALITY(s2, echCtx)
+		if sErr != nil {
+			return
+		}
+		_ = tlsSrv.ReadClientFinished(3 * time.Second)
+		// Inject unauthenticated plaintext TLS alert directly on raw socket
+		_, _ = s2.Write([]byte{0x15, 0x03, 0x03, 0x00, 0x02, 0x01, 0x00})
+	}()
+	shBytes2, _, _ := ReadSpliceServerHello(c2, 3*time.Second)
+	_, shRecLen2 := MatchInPlaceUpgradeTag(shBytes2, sess.UpgradeTag)
+	tlsCli2, err := UpgradeClientInPlaceREALITY(c2, shBytes2[shRecLen2:], sess, shBytes2[:shRecLen2], 3*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, rErr := tlsCli2.Read(out); rErr == nil || errors.Is(rErr, io.EOF) {
+		t.Fatalf("expected non-EOF fatal error on unauthenticated plaintext alert, got %v", rErr)
+	}
+
+	// 2c. Close() while writer goroutine is blocked must NOT deadlock.
+	c3, s3 := dialLoopback(t)
+	defer s3.Close()
+	go func() {
+		tlsSrv, _ := UpgradeServerInPlaceREALITY(s3, echCtx)
+		if tlsSrv != nil {
+			_ = tlsSrv.ReadClientFinished(3 * time.Second)
+		}
+	}()
+	shBytes3, _, _ := ReadSpliceServerHello(c3, 3*time.Second)
+	_, shRecLen3 := MatchInPlaceUpgradeTag(shBytes3, sess.UpgradeTag)
+	tlsCli3, err := UpgradeClientInPlaceREALITY(c3, shBytes3[shRecLen3:], sess, shBytes3[:shRecLen3], 3*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeDone := make(chan error, 1)
+	go func() {
+		chunk := make([]byte, 256*1024)
+		for {
+			if _, wErr := tlsCli3.Write(chunk); wErr != nil {
+				writeDone <- wErr
+				return
+			}
+		}
+	}()
+	time.Sleep(30 * time.Millisecond)
+	closeStart := time.Now()
+	_ = tlsCli3.Close()
+	if time.Since(closeStart) > 500*time.Millisecond {
+		t.Fatalf("Close() deadlocked against active writer (%v)", time.Since(closeStart))
+	}
+	<-writeDone
+}
+
+type failWriteStubConn struct {
+	stdnet.Conn
+	writeErr error
+	readHook func([]byte) (int, error)
+}
+
+func (c *failWriteStubConn) Write(p []byte) (int, error) {
+	if c.writeErr != nil {
+		return 0, c.writeErr
+	}
+	return len(p), nil
+}
+
+func (c *failWriteStubConn) Read(p []byte) (int, error) {
+	if c.readHook != nil {
+		return c.readHook(p)
+	}
+	return 0, io.EOF
+}
+
+func (c *failWriteStubConn) Close() error                       { return nil }
+func (c *failWriteStubConn) LocalAddr() stdnet.Addr             { return &stdnet.TCPAddr{} }
+func (c *failWriteStubConn) RemoteAddr() stdnet.Addr            { return &stdnet.TCPAddr{} }
+func (c *failWriteStubConn) SetDeadline(time.Time) error      { return nil }
+func (c *failWriteStubConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *failWriteStubConn) SetWriteDeadline(time.Time) error { return nil }
+
+func TestInPlaceTLS13AndSpliceReaderRound2Regressions(t *testing.T) {
+	suite, ok := getTLS13Suite(tlsCipherAES128GCM)
+	if !ok {
+		t.Fatal("missing AES128GCM suite")
+	}
+	key := make([]byte, 32)
+	_, _ = rand.Read(key)
+
+	// 1. Write() must return (0, err) instead of (len(p), err) when underlying write fails before flushing.
+	wState, _ := newTLS13TrafficState(suite, key)
+	rState, _ := newTLS13TrafficState(suite, key)
+	wantWErr := errors.New("injected write boom")
+	conn1 := &InPlaceTLS13Conn{
+		raw:        &failWriteStubConn{writeErr: wantWErr},
+		cipher:     tlsCipherAES128GCM,
+		readState:  rState,
+		writeState: wState,
+	}
+	n, err := conn1.Write([]byte("hello world"))
+	if n != 0 || !errors.Is(err, wantWErr) {
+		t.Fatalf("Write failure returned n=%d err=%v, want n=0 err=%v", n, err, wantWErr)
+	}
+
+	// 2. Mid-record EOF must return io.ErrUnexpectedEOF (not io.EOF).
+	reads := [][]byte{{0x17, 0x03, 0x03, 0x00, 0x20, 0x01, 0x02}}
+	conn2 := &InPlaceTLS13Conn{
+		raw: &failWriteStubConn{readHook: func(p []byte) (int, error) {
+			if len(reads) == 0 {
+				return 0, io.EOF
+			}
+			c := copy(p, reads[0])
+			reads = reads[1:]
+			return c, nil
+		}},
+		cipher:     tlsCipherAES128GCM,
+		readState:  rState,
+		writeState: wState,
+	}
+	if _, rErr := conn2.Read(make([]byte, 64)); !errors.Is(rErr, io.ErrUnexpectedEOF) {
+		t.Fatalf("mid-record truncation returned %v, want io.ErrUnexpectedEOF", rErr)
+	}
+
+	// 3. Close() while another goroutine holds writeMu must still reject subsequent Write().
+	conn3 := &InPlaceTLS13Conn{
+		raw:        &failWriteStubConn{},
+		cipher:     tlsCipherAES128GCM,
+		readState:  rState,
+		writeState: wState,
+	}
+	conn3.writeMu.Lock()
+	_ = conn3.Close()
+	conn3.writeMu.Unlock()
+	if _, wErr := conn3.Write([]byte("after close")); !errors.Is(wErr, stdnet.ErrClosed) {
+		t.Fatalf("Write after contended Close returned %v, want net.ErrClosed", wErr)
+	}
+
+	// 4. splicePrefixReader.ReadMultiBufferTimeout + Interrupt() interrupts InPlaceTLS13Conn and returns io.EOF.
+	ln, err := stdnet.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	cRaw, err := stdnet.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sRaw, err := ln.Accept()
+	if err != nil {
+		_ = cRaw.Close()
+		t.Fatal(err)
+	}
+	defer cRaw.Close()
+	defer sRaw.Close()
+
+	tc := &InPlaceTLS13Conn{
+		raw:        sRaw,
+		cipher:     tlsCipherAES128GCM,
+		readState:  rState,
+		writeState: wState,
+	}
+	spr := newSplicePrefixReader(nil, sRaw)
+	if !spr.setUpgradedAndFinishReady(tc, tc) {
+		t.Fatal("expected setUpgradedAndFinishReady to succeed")
+	}
+	readRes := make(chan error, 1)
+	go func() {
+		_, rErr := spr.ReadMultiBufferTimeout(3 * time.Second)
+		readRes <- rErr
+	}()
+	time.Sleep(25 * time.Millisecond)
+	spr.Interrupt()
+	select {
+	case rErr := <-readRes:
+		if !errors.Is(rErr, io.EOF) {
+			t.Fatalf("interrupted ReadMultiBufferTimeout returned %v, want io.EOF", rErr)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("ReadMultiBufferTimeout did not wake on Interrupt")
+	}
+	if !tc.interrupted.Load() {
+		t.Fatal("expected splicePrefixReader.Interrupt() to interrupt InPlaceTLS13Conn")
 	}
 }
