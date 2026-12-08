@@ -16,11 +16,13 @@ import (
 	stdnet "net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	goreality "github.com/xtls/reality"
 	"github.com/xtls/xray-core/common/buf"
+	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
@@ -521,5 +523,128 @@ func TestXrayKnownNonTLSPortAndBackoff(t *testing.T) {
 	c.clear(dst)
 	if c.has(dst, now.Add(40*time.Second)) {
 		t.Fatal("expected clear() to reset backoff cache entry")
+	}
+}
+
+func TestXrayClientAndServerInPlaceUpgradeTLS12Loopback(t *testing.T) {
+	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret := "loopback-in-place-secret"
+
+	// Construct minimal valid TLS 1.2 ServerHello + ServerHelloDone bytes.
+	shBody := make([]byte, 38)
+	shBody[0], shBody[1] = 0x03, 0x03 // TLS 1.2
+	_, _ = rand.Read(shBody[2:34])
+	shBody[34] = 0          // empty sessionID
+	shBody[35], shBody[36] = 0xc0, 0x2f // TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+	shBody[37] = 0          // compression null
+	shHS := append([]byte{0x02, 0, 0, byte(len(shBody))}, shBody...)
+	origTLS12SH := append([]byte{0x16, 0x03, 0x03, 0, byte(len(shHS))}, shHS...)
+	origTLS12SH = append(origTLS12SH, 0x16, 0x03, 0x03, 0x00, 0x04, 0x0e, 0x00, 0x00, 0x00) // ServerHelloDone
+
+	mockCKE := []byte{0x16, 0x03, 0x03, 0x00, 0x06, 0x10, 0x00, 0x00, 0x02, 0xaa, 0xbb}
+	mockApp := []byte{0x17, 0x03, 0x03, 0x00, 0x0b, 'h', 'e', 'l', 'l', 'o', '-', 't', 'l', 's', '1', '2'}
+
+	var originDials atomic.Int32
+	rCfg := &reality.Config{
+		PrivateKey:      priv.Bytes(),
+		ServerNames:     []string{"cover.local.test"},
+		EnableEchSplice: true,
+		SpliceSecret:    secret,
+	}
+	handler := reality.NewSpliceHandler(rCfg, &goreality.Config{
+		PrivateKey:  priv,
+		ServerNames: map[string]bool{"cover.local.test": true},
+	}, func(ctx context.Context, dest net.Destination) (io.ReadWriteCloser, error) {
+		originDials.Add(1)
+		o1, o2 := stdnet.Pipe()
+		go func() {
+			defer o2.Close()
+			b := make([]byte, 4096)
+			if _, rErr := o2.Read(b); rErr != nil { // ClientHello
+				return
+			}
+			_, _ = o2.Write(origTLS12SH)
+			if _, rErr := io.ReadFull(o2, b[:len(mockCKE)]); rErr != nil {
+				return
+			}
+			if _, rErr := io.ReadFull(o2, b[:len(mockApp)]); rErr != nil {
+				return
+			}
+			_, _ = o2.Write(mockApp)
+		}()
+		return o1, nil
+	})
+	if handler == nil {
+		t.Fatal("expected SpliceHandler")
+	}
+
+	h, _ := newTestClientHandler(t, priv.PublicKey().Bytes(), secret, "cover.local.test", true, true)
+	dialer := &testDialer{serverHandler: handler}
+
+	upR, upW := pipe.New(pipe.WithSizeLimit(64 * 1024))
+	dnR, dnW := pipe.New(pipe.WithSizeLimit(64 * 1024))
+	doneCh := make(chan error, 1)
+	go func() {
+		handled, _, _, _, pErr := h.tryProcessECHSplice(
+			context.Background(),
+			&transport.Link{Reader: upR, Writer: dnW},
+			dialer,
+			h.server,
+			&session.Outbound{Target: net.TCPDestination(net.DomainAddress("tls12.local"), 443)},
+			h.policyManager.ForLevel(0),
+		)
+		if !handled && pErr == nil {
+			pErr = errors.New("expected handled=true for in-place TLS 1.2 upgrade")
+		}
+		doneCh <- pErr
+	}()
+
+	// Browser writes TLS 1.3 ClientHello.
+	ch := makeTLS13DummyClientHello(t, "tls12.local")
+	if err := upW.WriteMultiBuffer(bytesToMultiBuffer(ch)); err != nil {
+		t.Fatal(err)
+	}
+	// Expect origin TLS 1.2 SH+SHD cleanly through Vision without disconnect!
+	var gotSH []byte
+	for len(gotSH) < len(origTLS12SH) {
+		mb, rErr := dnR.ReadMultiBuffer()
+		if rErr != nil {
+			t.Fatalf("read origin SH: %v", rErr)
+		}
+		for _, b := range mb {
+			gotSH = append(gotSH, b.Bytes()...)
+		}
+		buf.ReleaseMulti(mb)
+	}
+	if !bytes.Equal(gotSH, origTLS12SH) {
+		t.Fatalf("origin TLS 1.2 SH mismatch: got %x want %x", gotSH, origTLS12SH)
+	}
+	// Write ClientKeyExchange and AppData (transitions Vision CommandPaddingEnd).
+	_ = upW.WriteMultiBuffer(bytesToMultiBuffer(mockCKE))
+	_ = upW.WriteMultiBuffer(bytesToMultiBuffer(mockApp))
+
+	var gotApp []byte
+	for len(gotApp) < len(mockApp) {
+		mb, rErr := dnR.ReadMultiBuffer()
+		if rErr != nil {
+			t.Fatalf("read origin AppData: %v", rErr)
+		}
+		for _, b := range mb {
+			gotApp = append(gotApp, b.Bytes()...)
+		}
+		buf.ReleaseMulti(mb)
+	}
+	if !bytes.Equal(gotApp, mockApp) {
+		t.Fatalf("AppData mismatch: got %q want %q", gotApp, mockApp)
+	}
+	_ = upW.Close()
+	if err := <-doneCh; err != nil {
+		t.Fatalf("in-place loopback error: %v", err)
+	}
+	if originDials.Load() != 1 {
+		t.Fatalf("expected 1 single origin dial (0 RTT redial), got %d", originDials.Load())
 	}
 }

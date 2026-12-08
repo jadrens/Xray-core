@@ -10,6 +10,7 @@ import (
 	"context"
 	"io"
 	"math/rand/v2"
+	stdnet "net"
 	"runtime"
 	"strconv"
 	"time"
@@ -56,6 +57,20 @@ const (
 	CommandPaddingEnd      byte = 0x01
 	CommandPaddingDirect   byte = 0x02
 )
+
+func init() {
+	reality.RegisterInPlaceVisionWrapper(func(ctx context.Context, conn stdnet.Conn, userUUID []byte) (buf.Reader, buf.Writer) {
+		ts := NewTrafficState(userUUID)
+		ts.DisableXtls = true
+		ts.EnableXtls = false
+		ts.IsTLS = true
+		ts.IsTLS12orAbove = true
+		ts.NumberOfPacketToFilter = 0
+		r := NewVisionReader(buf.NewReader(conn), ts, true, ctx, conn, nil, nil, nil)
+		w := NewVisionWriter(buf.NewWriter(conn), ts, false, ctx, conn, nil, nil)
+		return r, w
+	})
+}
 
 // An Inbound processes inbound connections.
 type Inbound interface {

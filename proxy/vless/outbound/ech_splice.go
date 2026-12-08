@@ -661,7 +661,7 @@ func (h *Handler) tryProcessECHSplice(
 	}
 
 	trailing := firstBuf[recLen:]
-	maskedCH, mErr := reality.MaskECHClientHelloParsed(
+	sess, mErr := reality.MaskECHClientHelloSession(
 		parsedCH,
 		h.echSplice.serverPub,
 		h.echSplice.serverPubBytes[:],
@@ -684,13 +684,7 @@ func (h *Handler) tryProcessECHSplice(
 	})
 
 	_ = rawConn.SetWriteDeadline(time.Now().Add(clientSpliceWriteTimeout))
-	var wErr error
-	if len(trailing) > 0 {
-		bufs := stdnet.Buffers{maskedCH, trailing}
-		_, wErr = bufs.WriteTo(rawConn)
-	} else {
-		wErr = writeAllBytes(rawConn, maskedCH)
-	}
+	wErr := writeAllBytes(rawConn, sess.MaskedCH)
 	if wErr != nil {
 		stopProbeCancel()
 		_ = rawConn.Close()
@@ -711,7 +705,16 @@ func (h *Handler) tryProcessECHSplice(
 			return true, nil, false, false, ctx.Err()
 		}
 		h.echSplice.skipSplice.clear(resolvedDest)
-		// Spliced TLS 1.3 confirmed!
+		if matched, shRecLen := reality.MatchInPlaceUpgradeTag(shBytes, sess.UpgradeTag); matched {
+			return h.runInPlaceUpgraded(ctx, link, rawConn, sess, shBytes, shRecLen, trailing, hitEOF, resolvedDest, rec, ob, sessionPolicy)
+		}
+		// Spliced TLS 1.3 confirmed: flush any trailing post-ClientHello bytes raw before relaying.
+		if len(trailing) > 0 {
+			if wErr := writeAllBytes(rawConn, trailing); wErr != nil {
+				_ = rawConn.Close()
+				return true, nil, false, false, wErr
+			}
+		}
 	case reality.SHHRR, reality.SHAlert:
 		_ = rawConn.Close()
 		if ctx.Err() != nil {
@@ -880,6 +883,109 @@ func (h *Handler) tryProcessECHSplice(
 			return true, nil, false, false, nil
 		}
 		return true, nil, false, false, errors.New("spliced connection ends").Base(rErr)
+	}
+	return true, nil, false, false, nil
+}
+
+func (h *Handler) runInPlaceUpgraded(
+	ctx context.Context,
+	link *transport.Link,
+	rawConn stat.Connection,
+	sess *reality.ECHMaskSession,
+	shBytes []byte,
+	shRecLen int,
+	trailing []byte,
+	hitEOF bool,
+	resolvedDest net.Destination,
+	rec *protocol.ServerSpec,
+	ob *session.Outbound,
+	sessionPolicy policy.Session,
+) (bool, buf.Reader, bool, bool, error) {
+	prefixed := reality.NewPrefixConn(rawConn, shBytes[shRecLen:])
+	tlsConn, err := reality.UpgradeClientInPlaceREALITY(prefixed, sess, shBytes[:shRecLen], clientSpliceProbeTimeout)
+	if err != nil {
+		_ = rawConn.Close()
+		return true, nil, false, false, errors.New("REALITY ECH-Splice client in-place upgrade failed").Base(err)
+	}
+	h.echSplice.cb.recordSuccess()
+	h.echSplice.skipSplice.clear(resolvedDest)
+	ob.CanSpliceCopy = 3
+
+	errors.LogInfo(ctx, "REALITY ECH-Splice client: in-place upgraded ", resolvedDest, " via ", rec.Destination.NetAddr(), " (REALITY+Vision)")
+
+	trafficState := proxy.NewTrafficState(sess.VisionUUID[:])
+	trafficState.DisableXtls = true
+	trafficState.EnableXtls = false
+	trafficState.IsTLS = true
+	trafficState.IsTLS12orAbove = true
+	trafficState.NumberOfPacketToFilter = 0
+
+	visionReader := proxy.NewVisionReader(buf.NewReader(tlsConn), trafficState, false, ctx, tlsConn, nil, nil, ob)
+	visionWriter := proxy.NewVisionWriter(buf.NewWriter(tlsConn), trafficState, true, ctx, tlsConn, ob, nil)
+
+	if len(trailing) > 0 {
+		if wErr := visionWriter.WriteMultiBuffer(bytesToMultiBuffer(trailing)); wErr != nil {
+			_ = tlsConn.Close()
+			return true, nil, false, false, wErr
+		}
+	}
+
+	var newCtx context.Context
+	var newCancel context.CancelFunc
+	if session.TimeoutOnlyFromContext(ctx) {
+		newCtx, newCancel = context.WithCancel(context.Background())
+	}
+	relayCtx, cancel := context.WithCancel(ctx)
+	timer := signal.CancelAfterInactivity(relayCtx, func() {
+		cancel()
+		if newCancel != nil {
+			newCancel()
+		}
+	}, sessionPolicy.Timeouts.ConnectionIdle)
+	defer timer.SetTimeout(0)
+	if newCtx != nil {
+		relayCtx = newCtx
+	}
+	defer func() {
+		cancel()
+		if newCancel != nil {
+			newCancel()
+		}
+		_ = tlsConn.Close()
+	}()
+
+	uplinkReader := link.Reader
+	if hitEOF {
+		uplinkReader = newPrefixMultiBufferReader(nil, link.Reader, true)
+	}
+
+	var downlinkDone atomic.Bool
+	uplink := func() error {
+		defer timer.SetTimeout(sessionPolicy.Timeouts.DownlinkOnly)
+		if err := buf.Copy(uplinkReader, visionWriter, buf.UpdateActivity(timer)); err != nil {
+			if downlinkDone.Load() && goerrors.Is(errors.Cause(err), io.ErrClosedPipe) {
+				return nil
+			}
+			return errors.New("failed to transfer in-place upgraded uplink").Base(err)
+		}
+		_ = tlsConn.CloseWrite()
+		return nil
+	}
+	downlink := func() error {
+		defer timer.SetTimeout(sessionPolicy.Timeouts.UplinkOnly)
+		if err := buf.Copy(visionReader, link.Writer, buf.UpdateActivity(timer)); err != nil {
+			return errors.New("failed to transfer in-place upgraded downlink").Base(err)
+		}
+		downlinkDone.Store(true)
+		return nil
+	}
+
+	rErr := task.Run(relayCtx, uplink, task.OnSuccess(downlink, task.Close(link.Writer)))
+	if rErr != nil {
+		if downlinkDone.Load() && goerrors.Is(errors.Cause(rErr), io.ErrClosedPipe) {
+			return true, nil, false, false, nil
+		}
+		return true, nil, false, false, errors.New("in-place upgraded connection ends").Base(rErr)
 	}
 	return true, nil, false, false, nil
 }

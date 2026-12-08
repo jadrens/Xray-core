@@ -11,6 +11,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"math/big"
 	stdnet "net"
@@ -846,7 +847,7 @@ func TestPrefixConnCloseWriteAndGateClose(t *testing.T) {
 	var canceled atomicSliceCancel
 	inbound := &session.Inbound{CanSpliceCopy: 2}
 	dest := xraynet.TCPDestination(xraynet.DomainAddress("example.com"), 443)
-	gate := newSpliceGateWriter(g1, inbound, dest, func() { canceled.set() })
+	gate := newSpliceGateWriter(g1, inbound, dest, func() { canceled.set() }, nil, nil)
 	_ = gate.Close()
 	if !canceled.get() {
 		t.Fatal("expected unconfirmed spliceGateWriter.Close() to cancel context")
@@ -933,5 +934,190 @@ func BenchmarkXrayMaskUnmaskECHClientHello(b *testing.B) {
 		if _, _, err := unmaskECHClientHelloWithKeys(masked, priv, serverPubBytes, salt[:], allowedSNIs, now, time.Minute, nil); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+func buildTestClientHelloWithParams(sni string, cipherSuite, keyShareGroup uint16) []byte {
+	var body []byte
+	var rnd [32]byte
+	_, _ = rand.Read(rnd[:])
+	body = append(body, 0x03, 0x03)
+	body = append(body, rnd[:]...)
+	body = append(body, 32)
+	body = append(body, rnd[:]...) // 32B session_id
+	body = binary.BigEndian.AppendUint16(body, 2)
+	body = binary.BigEndian.AppendUint16(body, cipherSuite)
+	body = append(body, 1, 0)
+
+	var exts []byte
+	// SNI
+	sniData := encodeSNIExtension(sni)
+	exts = binary.BigEndian.AppendUint16(exts, extServerName)
+	exts = binary.BigEndian.AppendUint16(exts, uint16(len(sniData)))
+	exts = append(exts, sniData...)
+	// supported_versions TLS 1.3
+	sv := []byte{2, 0x03, 0x04}
+	exts = binary.BigEndian.AppendUint16(exts, extSupportedVersions)
+	exts = binary.BigEndian.AppendUint16(exts, uint16(len(sv)))
+	exts = append(exts, sv...)
+	// key_share
+	kLen := 32
+	if keyShareGroup == tlsGroupX25519MLKEM768 {
+		kLen = mlkem768CiphertextBytes + 32
+	}
+	var ks []byte
+	ks = binary.BigEndian.AppendUint16(ks, uint16(2+2+kLen))
+	ks = binary.BigEndian.AppendUint16(ks, keyShareGroup)
+	ks = binary.BigEndian.AppendUint16(ks, uint16(kLen))
+	ks = append(ks, make([]byte, kLen)...)
+	exts = binary.BigEndian.AppendUint16(exts, tlsExtKeyShare)
+	exts = binary.BigEndian.AppendUint16(exts, uint16(len(ks)))
+	exts = append(exts, ks...)
+
+	body = binary.BigEndian.AppendUint16(body, uint16(len(exts)))
+	body = append(body, exts...)
+	hs := make([]byte, 4+len(body))
+	hs[0] = 0x01
+	hs[1] = byte(len(body) >> 16)
+	hs[2] = byte(len(body) >> 8)
+	hs[3] = byte(len(body))
+	copy(hs[4:], body)
+	return wrapTLSRecord(0x16, hs)
+}
+
+func TestInPlaceREALITYTLS13HandshakeAndChecks(t *testing.T) {
+	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverPub := priv.PublicKey()
+	serverPubBytes := serverPub.Bytes()
+	secret := "in-place-reality-test-secret"
+	salt := deriveECHSalt(secret)
+	allowedSNIs := map[string]bool{"cover.example.com": true}
+	target := SpliceTarget{AddrType: echAtypDomain, Domain: "tls12.example.com", Port: 443}
+
+	cases := []struct {
+		name  string
+		suite uint16
+		group uint16
+	}{
+		{"AES128-X25519", tlsCipherAES128GCM, tlsGroupX25519},
+		{"AES256-X25519", tlsCipherAES256GCM, tlsGroupX25519},
+		{"ChaCha20-X25519MLKEM768", tlsCipherChaCha20Poly1305, tlsGroupX25519MLKEM768},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			origCH := buildTestClientHelloWithParams("tls12.example.com", tc.suite, tc.group)
+			ch, err := parseClientHello(origCH)
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := time.Now()
+			sess, err := MaskECHClientHelloSession(ch, serverPub, serverPubBytes, salt, "cover.example.com", target, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _, echCtx, err := unmaskECHClientHelloWithContext(sess.MaskedCH, priv, serverPubBytes, salt[:], allowedSNIs, now, time.Minute, nil)
+			if err != nil {
+				t.Fatalf("unmaskECHClientHelloWithContext: %v", err)
+			}
+			if echCtx == nil || !echCtx.clientSupportsInPlace {
+				t.Fatal("expected clientSupportsInPlace=true")
+			}
+			if echCtx.upgradeTag != sess.UpgradeTag || echCtx.authKey != sess.AuthKey || echCtx.visionUUID != sess.VisionUUID {
+				t.Fatal("derived upgrade material mismatch between client and server")
+			}
+
+			ln, err := stdnet.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ln.Close()
+
+			cConn, err := stdnet.Dial("tcp", ln.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cConn.Close()
+			sConn, err := ln.Accept()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sConn.Close()
+
+			srvErrCh := make(chan error, 1)
+			go func() {
+				tlsSrv, sErr := UpgradeServerInPlaceREALITY(sConn, echCtx)
+				if sErr != nil {
+					srvErrCh <- sErr
+					return
+				}
+				// 0.5-RTT write immediately after ServerHello..ServerFinished flight!
+				if _, sErr = tlsSrv.Write([]byte("0.5rtt-tls12-sh")); sErr != nil {
+					srvErrCh <- sErr
+					return
+				}
+				if sErr = tlsSrv.ReadClientFinished(3 * time.Second); sErr != nil {
+					srvErrCh <- sErr
+					return
+				}
+				buf := make([]byte, 64)
+				n, rErr := tlsSrv.Read(buf)
+				if rErr != nil {
+					srvErrCh <- rErr
+					return
+				}
+				if string(buf[:n]) != "client-key-exchange" {
+					srvErrCh <- fmt.Errorf("unexpected client msg: %q", string(buf[:n]))
+					return
+				}
+				if _, wErr := tlsSrv.Write([]byte("srv-app-reply")); wErr != nil {
+					srvErrCh <- wErr
+					return
+				}
+				_ = tlsSrv.CloseWrite()
+				srvErrCh <- nil
+			}()
+
+			shBytes, kind, rErr := ReadSpliceServerHello(cConn, 3*time.Second)
+			if rErr != nil || kind != SHTLS13 {
+				t.Fatalf("ReadSpliceServerHello: kind=%d err=%v", kind, rErr)
+			}
+			matched, shRecLen := MatchInPlaceUpgradeTag(shBytes, sess.UpgradeTag)
+			if !matched {
+				t.Fatal("expected MatchInPlaceUpgradeTag=true")
+			}
+			prefixed := NewPrefixConn(cConn, shBytes[shRecLen:])
+			tlsCli, err := UpgradeClientInPlaceREALITY(prefixed, sess, shBytes[:shRecLen], 3*time.Second)
+			if err != nil {
+				t.Fatalf("UpgradeClientInPlaceREALITY: %v", err)
+			}
+			b0 := make([]byte, 64)
+			n, err := tlsCli.Read(b0)
+			if err != nil || string(b0[:n]) != "0.5rtt-tls12-sh" {
+				t.Fatalf("0.5-RTT read mismatch: got %q err=%v", string(b0[:n]), err)
+			}
+			if _, err := tlsCli.Write([]byte("client-key-exchange")); err != nil {
+				t.Fatal(err)
+			}
+			n, err = tlsCli.Read(b0)
+			if err != nil || string(b0[:n]) != "srv-app-reply" {
+				t.Fatalf("app read mismatch: got %q err=%v", string(b0[:n]), err)
+			}
+			if _, err := tlsCli.Read(b0); err != io.EOF {
+				t.Fatalf("expected EOF on server close_notify, got %v", err)
+			}
+			if sErr := <-srvErrCh; sErr != nil {
+				t.Fatalf("server error: %v", sErr)
+			}
+		})
+	}
+
+	// Wrong upgradeTag must not match (so real TLS 1.3 ServerHello splices normally).
+	shPlain := makeRawServerHello([32]byte{1, 2, 3}, true, 0)
+	if matched, _ := MatchInPlaceUpgradeTag(wrapTLSRecord(0x16, shPlain), [16]byte{9, 9, 9}); matched {
+		t.Fatal("expected mismatched ServerHello random not to match")
 	}
 }
