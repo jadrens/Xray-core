@@ -50,15 +50,18 @@ func (m *mockFakeDNS) Close() error      { m.closed = true; return nil }
 func (m *mockFakeDNS) GetFakeIPForDomain(string) []net.Address {
 	return nil
 }
+
 func (m *mockFakeDNS) GetFakeIPForDomain3(string, bool, bool) []net.Address {
 	return nil
 }
+
 func (m *mockFakeDNS) GetDomainFromFakeDNS(ip net.Address) string {
 	if m.byIP == nil {
 		return ""
 	}
 	return m.byIP[ip.String()]
 }
+
 func (m *mockFakeDNS) IsIPInIPPool(ip net.Address) bool {
 	if !ip.Family().IsIP() {
 		return false
@@ -537,9 +540,9 @@ func TestXrayClientAndServerInPlaceUpgradeTLS12Loopback(t *testing.T) {
 	shBody := make([]byte, 38)
 	shBody[0], shBody[1] = 0x03, 0x03 // TLS 1.2
 	_, _ = rand.Read(shBody[2:34])
-	shBody[34] = 0          // empty sessionID
+	shBody[34] = 0                      // empty sessionID
 	shBody[35], shBody[36] = 0xc0, 0x2f // TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
-	shBody[37] = 0          // compression null
+	shBody[37] = 0                      // compression null
 	shHS := append([]byte{0x02, 0, 0, byte(len(shBody))}, shBody...)
 	origTLS12SH := append([]byte{0x16, 0x03, 0x03, 0, byte(len(shHS))}, shHS...)
 	origTLS12SH = append(origTLS12SH, 0x16, 0x03, 0x03, 0x00, 0x04, 0x0e, 0x00, 0x00, 0x00) // ServerHelloDone

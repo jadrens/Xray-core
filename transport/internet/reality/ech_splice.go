@@ -210,9 +210,11 @@ func SpliceTargetFromDestination(dest net.Destination) (SpliceTarget, error) {
 	return target, nil
 }
 
-type spliceDialerContextKey struct{}
-type spliceDispatcherContextKey struct{}
-type skipClientHandshakeContextKey struct{}
+type (
+	spliceDialerContextKey        struct{}
+	spliceDispatcherContextKey    struct{}
+	skipClientHandshakeContextKey struct{}
+)
 
 // ContextWithSkipClientHandshake instructs the TCP transport dialer to skip the REALITY
 // client TLS handshake (and header obfuscation) so an outer client can attempt ECH-Splice.

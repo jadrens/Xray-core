@@ -36,9 +36,9 @@ const (
 	tlsCipherAES256GCM        uint16 = 0x1302
 	tlsCipherChaCha20Poly1305 uint16 = 0x1303
 
-	tlsGroupX25519         uint16 = 0x001d
-	tlsGroupX25519MLKEM768 uint16 = 0x11ec
-	mlkem768CiphertextBytes       = 1088
+	tlsGroupX25519          uint16 = 0x001d
+	tlsGroupX25519MLKEM768  uint16 = 0x11ec
+	mlkem768CiphertextBytes        = 1088
 
 	tlsExtALPN     uint16 = 0x0010
 	tlsExtKeyShare uint16 = 0x0033

@@ -1304,9 +1304,9 @@ func (c *failWriteStubConn) Read(p []byte) (int, error) {
 	return 0, io.EOF
 }
 
-func (c *failWriteStubConn) Close() error                       { return nil }
-func (c *failWriteStubConn) LocalAddr() stdnet.Addr             { return &stdnet.TCPAddr{} }
-func (c *failWriteStubConn) RemoteAddr() stdnet.Addr            { return &stdnet.TCPAddr{} }
+func (c *failWriteStubConn) Close() error                     { return nil }
+func (c *failWriteStubConn) LocalAddr() stdnet.Addr           { return &stdnet.TCPAddr{} }
+func (c *failWriteStubConn) RemoteAddr() stdnet.Addr          { return &stdnet.TCPAddr{} }
 func (c *failWriteStubConn) SetDeadline(time.Time) error      { return nil }
 func (c *failWriteStubConn) SetReadDeadline(time.Time) error  { return nil }
 func (c *failWriteStubConn) SetWriteDeadline(time.Time) error { return nil }
