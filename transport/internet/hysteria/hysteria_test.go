@@ -406,4 +406,171 @@ func TestZeroRTT(t *testing.T) {
 		}
 		_ = conn.Close()
 	})
+
+	t.Run("ZeroRTTDefaultClientTLS", func(t *testing.T) {
+		// Default tlsSettings has EnableSessionResumption=false; EnableZeroRtt should still resume.
+		clientStreamCfg := newTestClientStreamConfig(authPass, true)
+		clientStreamCfg.SecuritySettings.(*xtls.Config).EnableSessionResumption = false
+		clientTLS := xtls.ConfigFromStreamSettings(clientStreamCfg).GetTLSConfig(xtls.WithDestination(dest))
+		clientTLS.InsecureSkipVerify = true
+		c := &client{
+			lock:       make(chan struct{}, 1),
+			dest:       dest,
+			config:     clientStreamCfg.ProtocolSettings.(*Config),
+			tlsConfig:  clientTLS,
+			quicParams: clientStreamCfg.QuicParams,
+		}
+		defer func() {
+			if c.conn != nil {
+				c.close()
+			}
+		}()
+
+		conn1, err := c.tcp(context.Background())
+		if err != nil {
+			t.Fatalf("cold dial failed: %v", err)
+		}
+		_, _ = conn1.Write([]byte("def-1"))
+		buf := make([]byte, 64)
+		n, err := conn1.Read(buf)
+		if err != nil && !errors.Is(err, io.EOF) {
+			t.Fatalf("cold read failed: %v", err)
+		}
+		if string(buf[:n]) != "def-1" {
+			t.Fatalf("cold echo mismatch: got %q", string(buf[:n]))
+		}
+		_ = conn1.Close()
+
+		time.Sleep(50 * time.Millisecond)
+		c.close()
+
+		conn2, err := c.tcp(context.Background())
+		if err != nil {
+			t.Fatalf("0-RTT dial failed: %v", err)
+		}
+		_, _ = conn2.Write([]byte("def-0rtt"))
+		n, err = conn2.Read(buf)
+		if err != nil && !errors.Is(err, io.EOF) {
+			t.Fatalf("0-RTT read failed: %v", err)
+		}
+		if string(buf[:n]) != "def-0rtt" {
+			t.Fatalf("0-RTT echo mismatch: got %q", string(buf[:n]))
+		}
+		_ = conn2.Close()
+
+		<-c.conn.HandshakeComplete()
+		state := c.conn.ConnectionState()
+		if !state.TLS.DidResume || !state.Used0RTT {
+			t.Fatalf("expected DidResume=true Used0RTT=true with default client TLS, got DidResume=%v Used0RTT=%v", state.TLS.DidResume, state.Used0RTT)
+		}
+	})
+
+	t.Run("ZeroRTTRejectedRecovery", func(t *testing.T) {
+		echoHandler := func(conn stat.Connection) {
+			go func() {
+				defer conn.Close()
+				buf := make([]byte, 1024)
+				n, err := conn.Read(buf)
+				if err != nil {
+					return
+				}
+				_, _ = conn.Write(buf[:n])
+			}()
+		}
+
+		srv1Cfg := newTestServerStreamConfig(t, authPass, true)
+		ln1, err := Listen(context.Background(), xnet.ParseAddress("127.0.0.1"), 0, srv1Cfg, echoHandler)
+		if err != nil {
+			t.Fatal(err)
+		}
+		port := xnet.Port(ln1.Addr().(*net.UDPAddr).Port)
+		rejDest := xnet.UDPDestination(xnet.ParseAddress("127.0.0.1"), port)
+
+		clientStreamCfg := newTestClientStreamConfig(authPass, true)
+		clientTLS := xtls.ConfigFromStreamSettings(clientStreamCfg).GetTLSConfig(xtls.WithDestination(rejDest))
+		clientTLS.InsecureSkipVerify = true
+		c := &client{
+			lock:       make(chan struct{}, 1),
+			dest:       rejDest,
+			config:     clientStreamCfg.ProtocolSettings.(*Config),
+			tlsConfig:  clientTLS,
+			quicParams: clientStreamCfg.QuicParams,
+		}
+		defer func() {
+			if c.conn != nil {
+				c.close()
+			}
+		}()
+
+		// 1st connection: caches 0-RTT ticket from server 1.
+		conn1, err := c.tcp(context.Background())
+		if err != nil {
+			t.Fatalf("cold dial failed: %v", err)
+		}
+		_, _ = conn1.Write([]byte("before-restart"))
+		buf := make([]byte, 64)
+		n, err := conn1.Read(buf)
+		if err != nil && !errors.Is(err, io.EOF) {
+			t.Fatalf("cold read failed: %v", err)
+		}
+		if string(buf[:n]) != "before-restart" {
+			t.Fatalf("cold echo mismatch: got %q", string(buf[:n]))
+		}
+		_ = conn1.Close()
+		time.Sleep(50 * time.Millisecond)
+
+		// Restart server on the same port with a brand new TLS ticket key (forces 0-RTT rejection).
+		c.close()
+		_ = ln1.Close()
+
+		srv2Cfg := newTestServerStreamConfig(t, authPass, true)
+		ln2, err := Listen(context.Background(), xnet.ParseAddress("127.0.0.1"), port, srv2Cfg, echoHandler)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln2.Close()
+
+		// Reconnect: 0-RTT is rejected by server 2, client must recover via NextConnection and replay first stream.
+		conn2, err := c.tcp(context.Background())
+		if err != nil {
+			t.Fatalf("post-restart dial failed: %v", err)
+		}
+		if _, err := conn2.Write([]byte("after-reject")); err != nil {
+			t.Fatalf("post-restart write failed: %v", err)
+		}
+		n, err = conn2.Read(buf)
+		if err != nil && !errors.Is(err, io.EOF) {
+			t.Fatalf("post-restart read failed: %v", err)
+		}
+		if string(buf[:n]) != "after-reject" {
+			t.Fatalf("post-restart echo mismatch: got %q", string(buf[:n]))
+		}
+		_ = conn2.Close()
+
+		// Wait for new ticket from server 2, then reconnect and verify 0-RTT works again!
+		time.Sleep(50 * time.Millisecond)
+		c.close()
+
+		conn3, err := c.tcp(context.Background())
+		if err != nil {
+			t.Fatalf("2nd reconnect dial failed: %v", err)
+		}
+		if _, err := conn3.Write([]byte("0rtt-again")); err != nil {
+			t.Fatalf("2nd reconnect write failed: %v", err)
+		}
+		n, err = conn3.Read(buf)
+		if err != nil && !errors.Is(err, io.EOF) {
+			t.Fatalf("2nd reconnect read failed: %v", err)
+		}
+		if string(buf[:n]) != "0rtt-again" {
+			t.Fatalf("2nd reconnect echo mismatch: got %q", string(buf[:n]))
+		}
+		_ = conn3.Close()
+
+		<-c.conn.HandshakeComplete()
+		state := c.conn.ConnectionState()
+		if !state.TLS.DidResume || !state.Used0RTT {
+			t.Fatalf("expected 0-RTT to work again after recovery, got DidResume=%v Used0RTT=%v", state.TLS.DidResume, state.Used0RTT)
+		}
+	})
 }

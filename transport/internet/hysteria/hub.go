@@ -38,9 +38,10 @@ type httpHandler struct {
 	addConn     internet.ConnHandler
 	conn        *quic.Conn
 
-	auth      atomic.Bool
-	authReady chan struct{}
-	user      *protocol.MemoryUser
+	auth         atomic.Bool
+	authReady    chan struct{}
+	earlyPending atomic.Int32
+	user         *protocol.MemoryUser
 }
 
 func (h *httpHandler) AuthHTTP(w http.ResponseWriter, r *http.Request) bool {
@@ -131,6 +132,11 @@ func (h *httpHandler) StreamDispatcher(ft http3.FrameType, stream *quic.Stream, 
 			if !h.config.EnableZeroRtt {
 				return false, nil
 			}
+			if h.earlyPending.Add(1) > maxZeroRttEarlyStreams {
+				h.earlyPending.Add(-1)
+				return false, nil
+			}
+			defer h.earlyPending.Add(-1)
 			timer := time.NewTimer(zeroRttAuthWaitTimeout)
 			select {
 			case <-h.authReady:

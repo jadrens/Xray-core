@@ -3,6 +3,7 @@ package hysteria
 import (
 	"context"
 	"encoding/binary"
+	stderrors "errors"
 	"io"
 	"sync"
 	"time"
@@ -15,6 +16,39 @@ import (
 	"github.com/xtls/xray-core/transport/internet"
 )
 
+type zeroRttAuthState struct {
+	qconn *quic.Conn
+	done  chan struct{}
+	err   error
+	once  sync.Once
+}
+
+func newZeroRttAuthState(qconn *quic.Conn) *zeroRttAuthState {
+	return &zeroRttAuthState{
+		qconn: qconn,
+		done:  make(chan struct{}),
+	}
+}
+
+func (s *zeroRttAuthState) finish(err error) {
+	s.once.Do(func() {
+		s.err = err
+		close(s.done)
+	})
+}
+
+func (s *zeroRttAuthState) isDone() bool {
+	if s == nil {
+		return true
+	}
+	select {
+	case <-s.done:
+		return true
+	default:
+		return false
+	}
+}
+
 type interConn struct {
 	stream *quic.Stream
 	local  net.Addr
@@ -24,6 +58,10 @@ type interConn struct {
 	user   *protocol.MemoryUser
 	lock   chan struct{}
 	mu     sync.Mutex
+
+	earlyAuth     *zeroRttAuthState
+	earlyBuf      []byte
+	earlyOverflow bool
 }
 
 func (c *interConn) unlock() {
@@ -34,22 +72,116 @@ func (c *interConn) User() *protocol.MemoryUser {
 	return c.user
 }
 
+func (c *interConn) replayAfter0RTTRejected(origStream *quic.Stream) error {
+	c.mu.Lock()
+	if c.stream != origStream {
+		c.mu.Unlock()
+		return nil
+	}
+	auth := c.earlyAuth
+	c.mu.Unlock()
+	if auth == nil {
+		return quic.Err0RTTRejected
+	}
+	<-auth.done
+	if auth.err != nil {
+		return auth.err
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.stream != origStream {
+		return nil
+	}
+	if c.earlyOverflow {
+		c.earlyAuth = nil
+		c.earlyBuf = nil
+		return quic.Err0RTTRejected
+	}
+	newStream, err := auth.qconn.OpenStream()
+	if err != nil {
+		return err
+	}
+	if len(c.earlyBuf) > 0 {
+		if _, err := newStream.Write(c.earlyBuf); err != nil {
+			newStream.CancelRead(0)
+			newStream.CancelWrite(0)
+			return err
+		}
+	}
+	c.stream = newStream
+	c.earlyAuth = nil
+	c.earlyBuf = nil
+	return nil
+}
+
 func (c *interConn) Read(b []byte) (int, error) {
-	return c.stream.Read(b)
+	c.mu.Lock()
+	s := c.stream
+	hasEarly := c.earlyAuth != nil
+	c.mu.Unlock()
+
+	n, err := s.Read(b)
+	if err == nil {
+		if hasEarly {
+			c.lock <- struct{}{}
+			c.mu.Lock()
+			c.earlyAuth = nil
+			c.earlyBuf = nil
+			c.mu.Unlock()
+			c.unlock()
+		}
+		return n, nil
+	}
+	if hasEarly && stderrors.Is(err, quic.Err0RTTRejected) {
+		c.lock <- struct{}{}
+		replayErr := c.replayAfter0RTTRejected(s)
+		if replayErr != nil {
+			c.unlock()
+			return 0, replayErr
+		}
+		c.mu.Lock()
+		s = c.stream
+		c.mu.Unlock()
+		c.unlock()
+		return s.Read(b)
+	}
+	return n, err
 }
 
 func (c *interConn) Write(b []byte) (int, error) {
 	c.lock <- struct{}{}
 	defer c.unlock()
 
+	data := b
 	if c.client {
 		c.client = false
-		if _, err := c.stream.Write(append(quicvarint.Append(nil, FrameTypeTCPRequest), b...)); err != nil {
-			return 0, err
+		data = append(quicvarint.Append(nil, FrameTypeTCPRequest), b...)
+	}
+
+	c.mu.Lock()
+	if c.earlyAuth != nil {
+		if len(c.earlyBuf)+len(data) <= maxZeroRttReplayBytes {
+			c.earlyBuf = append(c.earlyBuf, data...)
+		} else {
+			c.earlyOverflow = true
+		}
+	}
+	s := c.stream
+	hasEarly := c.earlyAuth != nil
+	c.mu.Unlock()
+
+	_, err := s.Write(data)
+	if err != nil && hasEarly && stderrors.Is(err, quic.Err0RTTRejected) {
+		if replayErr := c.replayAfter0RTTRejected(s); replayErr != nil {
+			return 0, replayErr
 		}
 		return len(b), nil
 	}
-	return c.stream.Write(b)
+	if err != nil {
+		return 0, err
+	}
+	return len(b), nil
 }
 
 func (c *interConn) Close() error {

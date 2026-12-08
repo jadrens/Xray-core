@@ -38,10 +38,11 @@ type client struct {
 	finalMask    *finalmask.FinalMask
 	quicParams   *internet.QuicParams
 
-	conn    *quic.Conn
-	tr      *quic.Transport
-	pktConn net.PacketConn
-	udpSM   *udpSessionManager
+	conn      *quic.Conn
+	tr        *quic.Transport
+	pktConn   net.PacketConn
+	udpSM     *udpSessionManager
+	earlyAuth *zeroRttAuthState
 }
 
 func (c *client) status() status {
@@ -64,6 +65,7 @@ func (c *client) close() {
 	c.tr = nil
 	c.pktConn = nil
 	c.udpSM = nil
+	c.earlyAuth = nil
 }
 
 func (c *client) dial(ctx context.Context) error {
@@ -242,6 +244,7 @@ func applyClientCongestion(conn *quic.Conn, quicParams *internet.QuicParams, dow
 func (c *client) dialZeroRtt(ctx context.Context, tr *quic.Transport, pktConn net.PacketConn, udpAddr net.Addr, quicConfig *quic.Config, quicParams *internet.QuicParams, req *http.Request) error {
 	tlsCfg := c.tlsConfig.Clone()
 	tlsCfg.NextProtos = []string{http3.NextProtoH3}
+	tlsCfg.SessionTicketsDisabled = false
 
 	conn, err := tr.DialEarly(ctx, udpAddr, tlsCfg, quicConfig)
 	if err != nil {
@@ -256,13 +259,13 @@ func (c *client) dialZeroRtt(ctx context.Context, tr *quic.Transport, pktConn ne
 		_ = pktConn.Close()
 	}
 
-	sendAuth := func(qconn *quic.Conn) (*http3.RequestStream, error) {
-		h3t := &http3.Transport{
-			TLSClientConfig: tlsCfg,
-			QUICConfig:      quicConfig,
-		}
-		h3Conn := h3t.NewClientConn(qconn)
-		reqStream, err := h3Conn.OpenRequestStream(ctx)
+	h3t := &http3.Transport{
+		TLSClientConfig: tlsCfg,
+		QUICConfig:      quicConfig,
+	}
+
+	sendAuth := func(authCtx context.Context, h3Conn *http3.ClientConn) (*http3.RequestStream, error) {
+		reqStream, err := h3Conn.OpenRequestStream(authCtx)
 		if err != nil {
 			return nil, err
 		}
@@ -275,11 +278,21 @@ func (c *client) dialZeroRtt(ctx context.Context, tr *quic.Transport, pktConn ne
 		return reqStream, nil
 	}
 
-	reqStream, err := sendAuth(conn)
+	wasEarly := false
+	select {
+	case <-conn.HandshakeComplete():
+	default:
+		wasEarly = true
+	}
+
+	h3Conn := h3t.NewClientConn(conn)
+	reqStream, err := sendAuth(ctx, h3Conn)
 	if stderrors.Is(err, quic.Err0RTTRejected) {
 		conn, err = conn.NextConnection(ctx)
 		if err == nil {
-			reqStream, err = sendAuth(conn)
+			wasEarly = false
+			h3Conn = h3t.NewClientConn(conn)
+			reqStream, err = sendAuth(ctx, h3Conn)
 		}
 	}
 	if err != nil {
@@ -287,24 +300,8 @@ func (c *client) dialZeroRtt(ctx context.Context, tr *quic.Transport, pktConn ne
 		return err
 	}
 
-	isEarly := false
-	select {
-	case <-conn.HandshakeComplete():
-	default:
-		isEarly = true
-	}
-
-	if !isEarly {
+	if !wasEarly {
 		resp, err := reqStream.ReadResponse()
-		if stderrors.Is(err, quic.Err0RTTRejected) {
-			conn, err = conn.NextConnection(ctx)
-			if err == nil {
-				reqStream, err = sendAuth(conn)
-			}
-			if err == nil {
-				resp, err = reqStream.ReadResponse()
-			}
-		}
 		if err != nil {
 			cleanup()
 			return err
@@ -319,9 +316,15 @@ func (c *client) dialZeroRtt(ctx context.Context, tr *quic.Transport, pktConn ne
 		applyClientCongestion(conn, quicParams, down)
 	}
 
+	var authState *zeroRttAuthState
+	if wasEarly {
+		authState = newZeroRttAuthState(conn)
+	}
+
 	c.pktConn = pktConn
 	c.tr = tr
 	c.conn = conn
+	c.earlyAuth = authState
 	c.udpSM = &udpSessionManager{
 		conn: conn,
 		m:    make(map[uint32]*InterConn),
@@ -329,24 +332,49 @@ func (c *client) dialZeroRtt(ctx context.Context, tr *quic.Transport, pktConn ne
 	}
 	go c.udpSM.run()
 
-	if isEarly {
-		go func(qconn *quic.Conn, rs *http3.RequestStream) {
-			resp, err := rs.ReadResponse()
+	if wasEarly {
+		go func(qconn *quic.Conn, rs *http3.RequestStream, state *zeroRttAuthState) {
+			var resp *http.Response
+			var err error
+			select {
+			case <-qconn.HandshakeComplete():
+			case <-qconn.Context().Done():
+				err = context.Cause(qconn.Context())
+			}
+			if err == nil {
+				if qconn.ConnectionState().Used0RTT {
+					resp, err = rs.ReadResponse()
+				} else {
+					retryCtx, cancel := context.WithTimeout(qconn.Context(), 15*time.Second)
+					defer cancel()
+					qconn, err = qconn.NextConnection(retryCtx)
+					if err == nil {
+						rs, err = sendAuth(retryCtx, h3t.NewClientConn(qconn))
+					}
+					if err == nil {
+						resp, err = rs.ReadResponse()
+					}
+				}
+			}
 			if err != nil {
 				errors.LogDebugInner(context.Background(), err, "hysteria 0-RTT auth failed")
+				state.finish(err)
 				_ = qconn.CloseWithError(closeErrCodeProtocolError, "")
 				return
 			}
 			_ = resp.Body.Close()
 			if resp.StatusCode != StatusAuthOK {
+				authErr := errors.New("auth failed code ", resp.StatusCode)
 				errors.LogDebug(context.Background(), "hysteria 0-RTT auth failed code ", resp.StatusCode)
+				state.finish(authErr)
 				_ = qconn.CloseWithError(closeErrCodeProtocolError, "")
 				return
 			}
 			down, _ := strconv.ParseUint(resp.Header.Get(CommonHeaderCCRX), 10, 64)
 			errors.LogDebug(context.Background(), "ECHAccepted ", qconn.ConnectionState().TLS.ECHAccepted)
 			applyClientCongestion(qconn, quicParams, down)
-		}(conn, reqStream)
+			state.finish(nil)
+		}(conn, reqStream, authState)
 	}
 
 	return nil
@@ -370,17 +398,33 @@ func (c *client) tcp(ctx context.Context) (stat.Connection, error) {
 	}
 
 	stream, err := c.conn.OpenStream()
+	if err != nil && stderrors.Is(err, quic.Err0RTTRejected) && c.earlyAuth != nil {
+		select {
+		case <-c.earlyAuth.done:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		if c.earlyAuth.err != nil {
+			return nil, c.earlyAuth.err
+		}
+		stream, err = c.conn.OpenStream()
+	}
 	if err != nil {
 		return nil, err
 	}
 
-	return &interConn{
-		stream: stream,
-		local:  c.conn.LocalAddr(),
-		remote: c.conn.RemoteAddr(),
+	var earlyAuth *zeroRttAuthState
+	if !c.earlyAuth.isDone() {
+		earlyAuth = c.earlyAuth
+	}
 
-		client: true,
-		lock:   make(chan struct{}, 1),
+	return &interConn{
+		stream:    stream,
+		local:     c.conn.LocalAddr(),
+		remote:    c.conn.RemoteAddr(),
+		client:    true,
+		lock:      make(chan struct{}, 1),
+		earlyAuth: earlyAuth,
 	}, nil
 }
 
@@ -395,6 +439,17 @@ func (c *client) udp(ctx context.Context) (stat.Connection, error) {
 	err := c.dial(ctx)
 	if err != nil {
 		return nil, err
+	}
+
+	if c.earlyAuth != nil && !c.earlyAuth.isDone() {
+		select {
+		case <-c.earlyAuth.done:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		if c.earlyAuth.err != nil {
+			return nil, c.earlyAuth.err
+		}
 	}
 
 	return c.udpSM.udp()

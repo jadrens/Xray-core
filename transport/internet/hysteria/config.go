@@ -25,6 +25,8 @@ const (
 	udpMessageChanSize        = 1024
 	idleCleanupInterval       = 1 * time.Second
 	zeroRttAuthWaitTimeout    = 5 * time.Second
+	maxZeroRttEarlyStreams    = 32
+	maxZeroRttReplayBytes     = 64 * 1024
 )
 
 const (
