@@ -139,18 +139,24 @@ type spliceUserLookup interface {
 	LookupUser(id [16]byte) *protocol.MemoryUser
 }
 
+type spliceUserShortIDLookup interface {
+	LookupUserByShortID(shortID uint16) *protocol.MemoryUser
+}
+
 func (w *tcpWorker) spliceDispatch(
 	dest net.Destination,
-	userUUID [16]byte,
+	userShortID uint16,
 	rawConn net.Conn,
 	makeLink func(statConn net.Conn, cancel context.CancelFunc) (*session.Inbound, *transport.Link, func()),
 ) error {
 	var user *protocol.MemoryUser
-	if lookup, ok := w.proxy.(spliceUserLookup); ok {
-		user = lookup.LookupUser(userUUID)
+	if lookup, ok := w.proxy.(spliceUserShortIDLookup); ok {
+		user = lookup.LookupUserByShortID(userShortID)
 		if user == nil {
-			return errors.New("REALITY ECH-Splice: unknown user UUID")
+			return errors.New("REALITY ECH-Splice: unknown user short ID")
 		}
+	} else if _, ok := w.proxy.(spliceUserLookup); ok {
+		return errors.New("REALITY ECH-Splice: short-ID user lookup unsupported")
 	}
 
 	statConn := rawConn
@@ -199,6 +205,14 @@ func (w *tcpWorker) spliceDispatch(
 }
 
 func (w *tcpWorker) Start() error {
+	if realityCfg := reality.ConfigFromStreamSettings(w.stream); realityCfg != nil && realityCfg.EnableEchSplice {
+		if enforcer, ok := w.proxy.(interface{ EnableStrictShortIDs() error }); ok {
+			if err := enforcer.EnableStrictShortIDs(); err != nil {
+				return errors.New("failed to enable ECH-Splice user short ID validation").Base(err)
+			}
+		}
+	}
+
 	ctx := context.Background()
 	if w.dispatcher != nil {
 		ctx = reality.ContextWithSpliceDispatcher(ctx, w.spliceDispatch)

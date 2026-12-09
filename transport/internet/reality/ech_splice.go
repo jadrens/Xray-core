@@ -7,13 +7,13 @@ import (
 	"crypto/cipher"
 	"crypto/ecdh"
 	"crypto/hkdf"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	stdnet "net"
 	"net/netip"
 	"strings"
@@ -34,7 +34,8 @@ import (
 )
 
 const (
-	echPayloadVersion = 3
+	echPayloadVersion = 4
+	echAuthTagLen     = 8
 
 	echTypeOuter     = 0x00
 	echKDFHKDFSHA256 = 0x0001
@@ -42,11 +43,16 @@ const (
 	echExtHeaderLen  = 42 // type(1) + kdf(2) + aead(2) + cfgID(1) + encLen(2) + enc(32) + payloadLen(2)
 	echMinPayloadLen = 144
 
+	echWireV4Marker      byte = 0x40
+	echVersionHeaderMask byte = 0xc0
+
 	echFlagInPlaceReality   byte = 0x01
 	echFlagSNIMatchesTarget byte = 0x02
 	echFlagHasOrigECH       byte = 0x04
 	echFlagDefaultPort443   byte = 0x08
-	echFlagMask             byte = 0x0f
+	echFlagTokenizedDomain  byte = 0x10
+	echFlagCompactOrigECH   byte = 0x20
+	echFlagMask             byte = 0x3f
 	echNoSNIIdx             byte = 0xff
 
 	echAtypIPv4   = 1
@@ -91,30 +97,94 @@ func isGREASE(v uint16) bool {
 	return (v&0x0f0f) == 0x0a0a && (v>>8) == (v&0xff)
 }
 
-func deriveECHSalt(secret string) [32]byte {
-	return sha256.Sum256([]byte("xray-reality-ech-splice-v3:" + secret))
+// DeriveECHSalt derives the 32-byte Wire v4 salt from spliceSecret.
+func DeriveECHSalt(secret string) [32]byte {
+	return sha256.Sum256([]byte("xray-reality-ech-splice-v4:" + secret))
 }
 
-func deriveECHAEAD(shared, salt []byte, ephPub, serverPub []byte, cfgID byte) (cipher.AEAD, []byte, error) {
+func deriveECHSalt(secret string) [32]byte {
+	return DeriveECHSalt(secret)
+}
+
+// DeriveECHUserShortID derives a 2-byte routing tag from a normalized VLESS UUID.
+// Matches vless.DeriveUserShortID byte-for-byte.
+func DeriveECHUserShortID(userUUID [16]byte) uint16 {
+	norm := userUUID
+	norm[6] = 0
+	norm[7] = 0
+	var msg [32]byte
+	copy(msg[:16], "xray-ech-uid-v4:")
+	copy(msg[16:32], norm[:])
+	h := sha256.Sum256(msg[:])
+	return binary.BigEndian.Uint16(h[:2])
+}
+
+func deriveECHEtM(shared, salt []byte, ephPub, serverPub []byte, cfgID byte) (cipher.Stream, [32]byte, error) {
 	var infoBuf [96]byte
-	info := append(infoBuf[:0], "xray-reality-ech-splice-v3-aead"...)
+	info := append(infoBuf[:0], "xray-reality-ech-splice-v4-etm"...)
 	info = append(info, ephPub...)
 	info = append(info, serverPub...)
 	info = append(info, cfgID)
 
-	keyMaterial, err := hkdf.Key(sha256.New, shared, salt, string(info), 28)
+	var macKey [32]byte
+	keyMaterial, err := hkdf.Key(sha256.New, shared, salt, string(info), 64)
 	if err != nil {
-		return nil, nil, err
+		return nil, macKey, err
 	}
 	block, err := aes.NewCipher(keyMaterial[:16])
 	if err != nil {
-		return nil, nil, err
+		return nil, macKey, err
 	}
-	aead, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, nil, err
+	stream := cipher.NewCTR(block, keyMaterial[16:32])
+	copy(macKey[:], keyMaterial[32:64])
+	return stream, macKey, nil
+}
+
+func sealECHPayloadEtM(stream cipher.Stream, macKey [32]byte, aad, pt, dst []byte) []byte {
+	need := len(pt) + echAuthTagLen
+	var out []byte
+	if cap(dst) >= need {
+		out = dst[:need]
+	} else {
+		out = make([]byte, need)
 	}
-	return aead, keyMaterial[16:28], nil
+	ct := out[:len(pt)]
+	stream.XORKeyStream(ct, pt)
+
+	mac := hmac.New(sha256.New, macKey[:])
+	mac.Write(aad)
+	mac.Write(ct)
+	var sum [32]byte
+	mac.Sum(sum[:0])
+	copy(out[len(pt):], sum[:echAuthTagLen])
+	return out
+}
+
+func openECHPayloadEtM(stream cipher.Stream, macKey [32]byte, aad, wire, dst []byte) ([]byte, error) {
+	if len(wire) < echAuthTagLen {
+		return nil, errors.New("ECH EtM payload too short")
+	}
+	ctLen := len(wire) - echAuthTagLen
+	ct := wire[:ctLen]
+	tag := wire[ctLen:]
+
+	mac := hmac.New(sha256.New, macKey[:])
+	mac.Write(aad)
+	mac.Write(ct)
+	var sum [32]byte
+	mac.Sum(sum[:0])
+	if !hmac.Equal(tag, sum[:echAuthTagLen]) {
+		return nil, errors.New("ECH EtM authentication failed")
+	}
+
+	var pt []byte
+	if cap(dst) >= ctLen {
+		pt = dst[:ctLen]
+	} else {
+		pt = make([]byte, ctLen)
+	}
+	stream.XORKeyStream(pt, ct)
+	return pt, nil
 }
 
 func buildECHOuterAADInto(dst, rawRecord []byte, echExtDataOffset, payloadLen int) ([]byte, error) {
@@ -180,7 +250,7 @@ type SpliceDialFunc func(ctx context.Context, dest net.Destination) (io.ReadWrit
 // so outbound routing, freedom SSRF protection, stats, and downlink splice(2) apply.
 type SpliceDispatchFunc func(
 	dest net.Destination,
-	userUUID [16]byte,
+	userShortID uint16,
 	rawConn net.Conn,
 	makeLink func(statConn net.Conn, cancel context.CancelFunc) (*session.Inbound, *transport.Link, func()),
 ) error
@@ -894,18 +964,82 @@ func findECHInsertIdx(exts []tlsExtension, sniIdx int) int {
 	return insertIdx
 }
 
-func computeRFC9849CTLen(rawPTLen int) int {
-	targetCT := rawPTLen + 16
-	if targetCT < echMinPayloadLen {
-		targetCT = echMinPayloadLen
+var chromeGREASEPayloadLens = [4]int{144, 176, 208, 240}
+
+func computeWireV4PayloadLen(rawPTLen int) int {
+	minTotal := rawPTLen + 1 + echAuthTagLen
+	if minTotal <= 144 {
+		var b [1]byte
+		_, _ = rand.Read(b[:])
+		return chromeGREASEPayloadLens[b[0]&3]
 	}
+	for _, bucket := range chromeGREASEPayloadLens[1:] {
+		if minTotal <= bucket {
+			return bucket
+		}
+	}
+	targetCT := minTotal
 	if rem := (targetCT - 16) % 32; rem != 0 {
 		targetCT += 32 - rem
 	}
 	return targetCT
 }
 
-// MaskECHClientHello rewrites a TLS 1.3 ClientHello with a Wire v3 RFC-9849 ECH-Splice payload
+func reconstructTimestamp24(now time.Time, ts24 uint32) time.Time {
+	nowSec := now.Unix()
+	nowMod := nowSec & 0x00ffffff
+	delta := int64(ts24&0x00ffffff) - nowMod
+	if delta >= (1 << 23) {
+		delta -= 1 << 24
+	} else if delta < -(1 << 23) {
+		delta += 1 << 24
+	}
+	return time.Unix(nowSec+delta, 0)
+}
+
+func tryEncodeCompactOrigECH(origECH []byte) (code byte, cfgID byte, enc []byte, payload []byte, ok bool) {
+	if len(origECH) < echExtHeaderLen {
+		return 0, 0, nil, nil, false
+	}
+	if origECH[0] != echTypeOuter ||
+		binary.BigEndian.Uint16(origECH[1:3]) != echKDFHKDFSHA256 ||
+		binary.BigEndian.Uint16(origECH[3:5]) != echAEADAES128GCM ||
+		binary.BigEndian.Uint16(origECH[6:8]) != 32 {
+		return 0, 0, nil, nil, false
+	}
+	pLen := int(binary.BigEndian.Uint16(origECH[40:42]))
+	if echExtHeaderLen+pLen != len(origECH) {
+		return 0, 0, nil, nil, false
+	}
+	for i, sz := range chromeGREASEPayloadLens {
+		if pLen == sz {
+			return byte(i), origECH[5], origECH[8:40], origECH[echExtHeaderLen:], true
+		}
+	}
+	return 0, 0, nil, nil, false
+}
+
+func decodeCompactOrigECH(code byte, cfgID byte, enc []byte, payload []byte) ([]byte, error) {
+	if int(code) >= len(chromeGREASEPayloadLens) || len(enc) != 32 {
+		return nil, errors.New("invalid compact origECH metadata")
+	}
+	pLen := chromeGREASEPayloadLens[code]
+	if len(payload) != pLen {
+		return nil, errors.New("compact origECH payload length mismatch")
+	}
+	out := make([]byte, echExtHeaderLen+pLen)
+	out[0] = echTypeOuter
+	binary.BigEndian.PutUint16(out[1:3], echKDFHKDFSHA256)
+	binary.BigEndian.PutUint16(out[3:5], echAEADAES128GCM)
+	out[5] = cfgID
+	binary.BigEndian.PutUint16(out[6:8], 32)
+	copy(out[8:40], enc)
+	binary.BigEndian.PutUint16(out[40:42], uint16(pLen))
+	copy(out[echExtHeaderLen:], payload)
+	return out, nil
+}
+
+// MaskECHClientHello rewrites a TLS 1.3 ClientHello with a Wire v4 RFC-9849 ECH-Splice payload
 // and an outer cover SNI, binding the full outer ClientHello (with zeroed ECH payload) as AAD.
 func MaskECHClientHello(orig []byte, serverPub *ecdh.PublicKey, secret, coverSNI string, target SpliceTarget, userUUID [16]byte, now time.Time) ([]byte, error) {
 	if serverPub == nil || secret == "" {
@@ -951,8 +1085,8 @@ func MaskECHClientHelloSession(chIn *ParsedClientHello, serverPub *ecdh.PublicKe
 		return nil, errors.New("ClientHello does not offer TLS 1.3")
 	}
 	unixSec := now.Unix()
-	if unixSec < 0 || unixSec > math.MaxUint32 {
-		return nil, errors.New("ECH-Splice timestamp out of uint32 range")
+	if unixSec < 0 {
+		return nil, errors.New("ECH-Splice timestamp negative")
 	}
 	// Clone extension slice so we never mutate caller's *ParsedClientHello.
 	chCopy := *chIn
@@ -964,7 +1098,7 @@ func MaskECHClientHelloSession(chIn *ParsedClientHello, serverPub *ecdh.PublicKe
 	rawSNIIdx := echNoSNIIdx
 	if ch.sniExtIdx >= 0 {
 		if ch.sniExtIdx >= int(echNoSNIIdx) {
-			return nil, errors.New("TLS extension index exceeds Wire v3 limit")
+			return nil, errors.New("TLS extension index exceeds Wire v4 limit")
 		}
 		rawSNIIdx = byte(ch.sniExtIdx)
 		origSNI = ch.extensions[ch.sniExtIdx].data
@@ -984,18 +1118,35 @@ func MaskECHClientHelloSession(chIn *ParsedClientHello, serverPub *ecdh.PublicKe
 		flags |= echFlagSNIMatchesTarget
 	}
 	var origECH []byte
+	var compactCode, compactCfgID byte
+	var compactEnc, compactPayload []byte
 	if ch.echExtIdx >= 0 {
 		flags |= echFlagHasOrigECH
 		origECH = ch.extensions[ch.echExtIdx].data
+		var ok bool
+		if compactCode, compactCfgID, compactEnc, compactPayload, ok = tryEncodeCompactOrigECH(origECH); ok {
+			flags |= echFlagCompactOrigECH
+		}
 	}
 
-	var ptStack [256]byte
+	var tokDomain []byte
+	if target.AddrType == echAtypDomain {
+		if enc, ok := encodeDomainTokenized(target.Domain); ok {
+			flags |= echFlagTokenizedDomain
+			tokDomain = enc
+		}
+	}
+
+	userShortID := DeriveECHUserShortID(userUUID)
+	ts24 := uint32(unixSec) & 0x00ffffff
+
+	var ptStack [512]byte
 	pt := ptStack[:0]
-	pt = append(pt, echPayloadVersion, flags)
-	var tsBuf [4]byte
-	binary.BigEndian.PutUint32(tsBuf[:], uint32(unixSec))
-	pt = append(pt, tsBuf[:]...)
-	pt = append(pt, userUUID[:]...)
+	pt = append(pt, echWireV4Marker|(flags&echFlagMask))
+	pt = append(pt, byte(ts24>>16), byte(ts24>>8), byte(ts24))
+	var u16 [2]byte
+	binary.BigEndian.PutUint16(u16[:], userShortID)
+	pt = append(pt, u16[:]...)
 	pt = append(pt, target.AddrType)
 	switch target.AddrType {
 	case echAtypIPv4:
@@ -1005,10 +1156,14 @@ func MaskECHClientHelloSession(chIn *ParsedClientHello, serverPub *ecdh.PublicKe
 		ip6 := target.IP.As16()
 		pt = append(pt, ip6[:]...)
 	case echAtypDomain:
-		pt = append(pt, byte(len(target.Domain)))
-		pt = append(pt, target.Domain...)
+		if (flags & echFlagTokenizedDomain) != 0 {
+			pt = append(pt, byte(len(tokDomain)))
+			pt = append(pt, tokDomain...)
+		} else {
+			pt = append(pt, byte(len(target.Domain)))
+			pt = append(pt, target.Domain...)
+		}
 	}
-	var u16 [2]byte
 	if (flags & echFlagDefaultPort443) == 0 {
 		binary.BigEndian.PutUint16(u16[:], target.Port)
 		pt = append(pt, u16[:]...)
@@ -1020,15 +1175,21 @@ func MaskECHClientHelloSession(chIn *ParsedClientHello, serverPub *ecdh.PublicKe
 		pt = append(pt, origSNI...)
 	}
 	if (flags & echFlagHasOrigECH) != 0 {
-		binary.BigEndian.PutUint16(u16[:], uint16(len(origECH)))
-		pt = append(pt, u16[:]...)
-		pt = append(pt, origECH...)
+		if (flags & echFlagCompactOrigECH) != 0 {
+			pt = append(pt, compactCode, compactCfgID)
+			pt = append(pt, compactEnc...)
+			pt = append(pt, compactPayload...)
+		} else {
+			binary.BigEndian.PutUint16(u16[:], uint16(len(origECH)))
+			pt = append(pt, u16[:]...)
+			pt = append(pt, origECH...)
+		}
 	}
 
-	targetCTLen := computeRFC9849CTLen(len(pt) + 1)
-	padLen := (targetCTLen - 16) - (len(pt) + 1)
+	targetCTLen := computeWireV4PayloadLen(len(pt))
+	padLen := (targetCTLen - echAuthTagLen) - (len(pt) + 1)
 	if padLen < 0 || padLen > 255 {
-		return nil, errors.New("unexpected Wire v3 padding length")
+		return nil, errors.New("unexpected Wire v4 padding length")
 	}
 	if padLen > 0 {
 		oldLen := len(pt)
@@ -1060,7 +1221,7 @@ func MaskECHClientHelloSession(chIn *ParsedClientHello, serverPub *ecdh.PublicKe
 	}
 	cfgID := cfgIDBuf[0]
 
-	aead, nonce, err := deriveECHAEAD(shared, salt[:], ephPubBytes, serverPubBytes, cfgID)
+	ctrStream, macKey, err := deriveECHEtM(shared, salt[:], ephPubBytes, serverPubBytes, cfgID)
 	if err != nil {
 		return nil, err
 	}
@@ -1105,9 +1266,9 @@ func MaskECHClientHelloSession(chIn *ParsedClientHello, serverPub *ecdh.PublicKe
 		return nil, err
 	}
 	ctStart := echDataOffset + echExtHeaderLen
-	ct := aead.Seal(outer[ctStart:ctStart], nonce, pt, aad)
+	ct := sealECHPayloadEtM(ctrStream, macKey, aad, pt, outer[ctStart:ctStart])
 	if len(ct) != targetCTLen {
-		return nil, errors.New("unexpected sealed ciphertext length")
+		return nil, errors.New("unexpected sealed Wire v4 payload length")
 	}
 
 	prk, chHash, upgradeTag, err := DeriveInPlaceUpgradeTag(shared, salt[:], outer[5:])
@@ -1134,9 +1295,9 @@ func UnmaskECHClientHello(
 	now time.Time,
 	maxSkew time.Duration,
 	replaySeen func([32]byte) bool,
-) ([]byte, SpliceTarget, [16]byte, error) {
+) ([]byte, SpliceTarget, uint16, error) {
 	if serverPriv == nil || secret == "" {
-		return nil, SpliceTarget{}, [16]byte{}, errors.New("ECH-Splice not configured")
+		return nil, SpliceTarget{}, 0, errors.New("ECH-Splice not configured")
 	}
 	salt := deriveECHSalt(secret)
 	serverPubBytes := serverPriv.PublicKey().Bytes()
@@ -1176,9 +1337,9 @@ func unmaskECHClientHelloWithKeys(
 	now time.Time,
 	maxSkew time.Duration,
 	replayCheck func([32]byte) replayResult,
-) ([]byte, SpliceTarget, [16]byte, error) {
-	restored, target, userUUID, _, err := unmaskECHClientHelloWithContext(raw, serverPriv, serverPubBytes, salt, allowedSNIs, now, maxSkew, replayCheck)
-	return restored, target, userUUID, err
+) ([]byte, SpliceTarget, uint16, error) {
+	restored, target, userShortID, _, err := unmaskECHClientHelloWithContext(raw, serverPriv, serverPubBytes, salt, allowedSNIs, now, maxSkew, replayCheck)
+	return restored, target, userShortID, err
 }
 
 func unmaskECHClientHelloWithContext(
@@ -1190,136 +1351,146 @@ func unmaskECHClientHelloWithContext(
 	now time.Time,
 	maxSkew time.Duration,
 	replayCheck func([32]byte) replayResult,
-) ([]byte, SpliceTarget, [16]byte, *unmaskedECHContext, error) {
+) ([]byte, SpliceTarget, uint16, *unmaskedECHContext, error) {
 	ch, err := parseClientHello(raw)
 	if err != nil {
-		return nil, SpliceTarget{}, [16]byte{}, nil, err
+		return nil, SpliceTarget{}, 0, nil, err
 	}
 	if !ch.offersTLS13 {
-		return nil, SpliceTarget{}, [16]byte{}, nil, errors.New("outer ClientHello does not offer TLS 1.3")
+		return nil, SpliceTarget{}, 0, nil, errors.New("outer ClientHello does not offer TLS 1.3")
 	}
 	if ch.sniExtIdx < 0 || ch.echExtIdx < 0 || ch.echExtDataOffset < 0 {
-		return nil, SpliceTarget{}, [16]byte{}, nil, errors.New("missing SNI or ECH extension")
+		return nil, SpliceTarget{}, 0, nil, errors.New("missing SNI or ECH extension")
 	}
 	normSNI := strings.ToLower(strings.TrimSuffix(ch.sni, "."))
 	if len(allowedSNIs) > 0 && !allowedSNIs[normSNI] {
-		return nil, SpliceTarget{}, [16]byte{}, nil, fmt.Errorf("outer SNI %q not allowed by REALITY serverNames", ch.sni)
+		return nil, SpliceTarget{}, 0, nil, fmt.Errorf("outer SNI %q not allowed by REALITY serverNames", ch.sni)
 	}
 
 	echData := ch.extensions[ch.echExtIdx].data
 	if len(echData) < echExtHeaderLen+echMinPayloadLen {
-		return nil, SpliceTarget{}, [16]byte{}, nil, errors.New("ECH extension too short")
+		return nil, SpliceTarget{}, 0, nil, errors.New("ECH extension too short")
 	}
 	if echData[0] != echTypeOuter ||
 		binary.BigEndian.Uint16(echData[1:3]) != echKDFHKDFSHA256 ||
 		binary.BigEndian.Uint16(echData[3:5]) != echAEADAES128GCM ||
 		binary.BigEndian.Uint16(echData[6:8]) != 32 {
-		return nil, SpliceTarget{}, [16]byte{}, nil, errors.New("ECH header mismatch")
+		return nil, SpliceTarget{}, 0, nil, errors.New("ECH header mismatch")
 	}
 	cfgID := echData[5]
 	var ephPubBytes [32]byte
 	copy(ephPubBytes[:], echData[8:40])
 	payloadLen := int(binary.BigEndian.Uint16(echData[40:42]))
 	if payloadLen < echMinPayloadLen || (payloadLen-16)%32 != 0 || echExtHeaderLen+payloadLen != len(echData) {
-		return nil, SpliceTarget{}, [16]byte{}, nil, errors.New("ECH payload length mismatch")
+		return nil, SpliceTarget{}, 0, nil, errors.New("ECH payload length mismatch")
 	}
 	ct := echData[echExtHeaderLen:]
 
 	ephPub, err := ecdh.X25519().NewPublicKey(ephPubBytes[:])
 	if err != nil {
-		return nil, SpliceTarget{}, [16]byte{}, nil, err
+		return nil, SpliceTarget{}, 0, nil, err
 	}
 	shared, err := serverPriv.ECDH(ephPub)
 	if err != nil {
-		return nil, SpliceTarget{}, [16]byte{}, nil, err
+		return nil, SpliceTarget{}, 0, nil, err
 	}
 
-	aead, nonce, err := deriveECHAEAD(shared, salt, ephPubBytes[:], serverPubBytes, cfgID)
+	ctrStream, macKey, err := deriveECHEtM(shared, salt, ephPubBytes[:], serverPubBytes, cfgID)
 	if err != nil {
-		return nil, SpliceTarget{}, [16]byte{}, nil, err
+		return nil, SpliceTarget{}, 0, nil, err
 	}
 	var aadStack [2048]byte
 	aad, err := buildECHOuterAADInto(aadStack[:], raw, ch.echExtDataOffset, payloadLen)
 	if err != nil {
-		return nil, SpliceTarget{}, [16]byte{}, nil, err
+		return nil, SpliceTarget{}, 0, nil, err
 	}
 	var ptStack [512]byte
-	pt, err := aead.Open(ptStack[:0], nonce, ct, aad)
+	pt, err := openECHPayloadEtM(ctrStream, macKey, aad, ct, ptStack[:0])
 	if err != nil {
-		return nil, SpliceTarget{}, [16]byte{}, nil, errors.New("ECH AEAD authentication failed")
+		return nil, SpliceTarget{}, 0, nil, err
 	}
 
-	// Minimum Wire v3 plaintext: version(1) + flags(1) + ts(4) + uuid(16) + atyp(1) + ipv4(4) + sniIdx(1) + padLen(1) = 29
-	if len(pt) < 29 || pt[0] != echPayloadVersion {
-		return nil, SpliceTarget{}, [16]byte{}, nil, errors.New("invalid ECH payload version or length")
+	// Minimum Wire v4 plaintext: ver_flags(1) + ts24(3) + userShortID(2) + atyp(1) + ipv4(4) + sniIdx(1) + padLen(1) = 13
+	if len(pt) < 13 || (pt[0]&echVersionHeaderMask) != echWireV4Marker {
+		return nil, SpliceTarget{}, 0, nil, errors.New("invalid ECH payload version or length")
 	}
-	flags := pt[1]
-	if (flags & ^echFlagMask) != 0 {
-		return nil, SpliceTarget{}, [16]byte{}, nil, errors.New("unknown ECH payload flags")
+	flags := pt[0] & echFlagMask
+	if (flags&echFlagCompactOrigECH) != 0 && (flags&echFlagHasOrigECH) == 0 {
+		return nil, SpliceTarget{}, 0, nil, errors.New("invalid compact origECH flag without HasOrigECH")
 	}
-	tsSec := binary.BigEndian.Uint32(pt[2:6])
-	ts := time.Unix(int64(tsSec), 0)
+	ts24 := uint32(pt[1])<<16 | uint32(pt[2])<<8 | uint32(pt[3])
+	ts := reconstructTimestamp24(now, ts24)
 	if maxSkew > 0 && now.Sub(ts).Abs() > maxSkew {
-		return nil, SpliceTarget{}, [16]byte{}, nil, errECHTimestampSkew
+		return nil, SpliceTarget{}, 0, nil, errECHTimestampSkew
 	}
 	if replayCheck != nil {
 		switch replayCheck(ephPubBytes) {
 		case replayDuplicate:
-			return nil, SpliceTarget{}, [16]byte{}, nil, errECHReplayDetected
+			return nil, SpliceTarget{}, 0, nil, errECHReplayDetected
 		case replayFull:
-			return nil, SpliceTarget{}, [16]byte{}, nil, errECHReplayCacheFull
+			return nil, SpliceTarget{}, 0, nil, errECHReplayCacheFull
 		}
 	}
 
-	var userUUID [16]byte
-	copy(userUUID[:], pt[6:22])
+	userShortID := binary.BigEndian.Uint16(pt[4:6])
 
-	pos := 22
+	pos := 6
 	var target SpliceTarget
 	target.AddrType = pt[pos]
 	pos++
 	switch target.AddrType {
 	case echAtypIPv4:
 		if pos+4 > len(pt) {
-			return nil, SpliceTarget{}, [16]byte{}, nil, errors.New("truncated IPv4 address")
+			return nil, SpliceTarget{}, 0, nil, errors.New("truncated IPv4 address")
 		}
 		target.IP = netip.AddrFrom4([4]byte(pt[pos : pos+4]))
 		pos += 4
 	case echAtypIPv6:
 		if pos+16 > len(pt) {
-			return nil, SpliceTarget{}, [16]byte{}, nil, errors.New("truncated IPv6 address")
+			return nil, SpliceTarget{}, 0, nil, errors.New("truncated IPv6 address")
 		}
 		target.IP = netip.AddrFrom16([16]byte(pt[pos : pos+16]))
 		pos += 16
 	case echAtypDomain:
 		if pos >= len(pt) {
-			return nil, SpliceTarget{}, [16]byte{}, nil, errors.New("truncated domain length")
+			return nil, SpliceTarget{}, 0, nil, errors.New("truncated domain length")
 		}
 		dLen := int(pt[pos])
 		pos++
 		if dLen == 0 || pos+dLen > len(pt) {
-			return nil, SpliceTarget{}, [16]byte{}, nil, errors.New("invalid domain length")
+			return nil, SpliceTarget{}, 0, nil, errors.New("invalid domain length")
 		}
-		target.Domain = string(pt[pos : pos+dLen])
+		if (flags & echFlagTokenizedDomain) != 0 {
+			dom, dErr := decodeDomainTokenized(pt[pos : pos+dLen])
+			if dErr != nil {
+				return nil, SpliceTarget{}, 0, nil, dErr
+			}
+			target.Domain = dom
+		} else {
+			target.Domain = string(pt[pos : pos+dLen])
+		}
 		pos += dLen
 	default:
-		return nil, SpliceTarget{}, [16]byte{}, nil, errors.New("invalid atyp")
+		return nil, SpliceTarget{}, 0, nil, errors.New("invalid atyp")
+	}
+	if (flags&echFlagTokenizedDomain) != 0 && target.AddrType != echAtypDomain {
+		return nil, SpliceTarget{}, 0, nil, errors.New("invalid tokenized domain flag for non-domain target")
 	}
 	if (flags & echFlagDefaultPort443) != 0 {
 		target.Port = 443
 	} else {
 		if pos+2 > len(pt) {
-			return nil, SpliceTarget{}, [16]byte{}, nil, errors.New("truncated port")
+			return nil, SpliceTarget{}, 0, nil, errors.New("truncated port")
 		}
 		target.Port = binary.BigEndian.Uint16(pt[pos : pos+2])
 		pos += 2
 	}
 	if err := validateTargetHost(target); err != nil {
-		return nil, SpliceTarget{}, [16]byte{}, nil, err
+		return nil, SpliceTarget{}, 0, nil, err
 	}
 
 	if pos >= len(pt) {
-		return nil, SpliceTarget{}, [16]byte{}, nil, errors.New("truncated origSNI index")
+		return nil, SpliceTarget{}, 0, nil, errors.New("truncated origSNI index")
 	}
 	rawSNIIdx := pt[pos]
 	pos++
@@ -1331,17 +1502,17 @@ func unmaskECHClientHelloWithContext(
 	var origSNI []byte
 	if (flags & echFlagSNIMatchesTarget) != 0 {
 		if origSNIIdx < 0 || target.AddrType != echAtypDomain {
-			return nil, SpliceTarget{}, [16]byte{}, nil, errors.New("invalid SNIMatchesTarget flag")
+			return nil, SpliceTarget{}, 0, nil, errors.New("invalid SNIMatchesTarget flag")
 		}
 		origSNI = encodeSNIExtension(target.Domain)
 	} else if origSNIIdx >= 0 {
 		if pos+2 > len(pt) {
-			return nil, SpliceTarget{}, [16]byte{}, nil, errors.New("truncated origSNI length")
+			return nil, SpliceTarget{}, 0, nil, errors.New("truncated origSNI length")
 		}
 		origSNILen := int(binary.BigEndian.Uint16(pt[pos : pos+2]))
 		pos += 2
 		if origSNILen == 0 || pos+origSNILen > len(pt) {
-			return nil, SpliceTarget{}, [16]byte{}, nil, errors.New("invalid origSNI bytes")
+			return nil, SpliceTarget{}, 0, nil, errors.New("invalid origSNI bytes")
 		}
 		origSNI = pt[pos : pos+origSNILen]
 		pos += origSNILen
@@ -1350,28 +1521,51 @@ func unmaskECHClientHelloWithContext(
 	hadOrigECH := (flags & echFlagHasOrigECH) != 0
 	var origECH []byte
 	if hadOrigECH {
-		if pos+2 > len(pt) {
-			return nil, SpliceTarget{}, [16]byte{}, nil, errors.New("truncated origECH length")
+		if (flags & echFlagCompactOrigECH) != 0 {
+			if pos+34 > len(pt) {
+				return nil, SpliceTarget{}, 0, nil, errors.New("truncated compact origECH header")
+			}
+			code := pt[pos]
+			oCfgID := pt[pos+1]
+			oEnc := pt[pos+2 : pos+34]
+			pos += 34
+			if int(code) >= len(chromeGREASEPayloadLens) {
+				return nil, SpliceTarget{}, 0, nil, errors.New("invalid compact origECH code")
+			}
+			oPayLen := chromeGREASEPayloadLens[code]
+			if pos+oPayLen+1 > len(pt) {
+				return nil, SpliceTarget{}, 0, nil, errors.New("truncated compact origECH payload")
+			}
+			var decErr error
+			origECH, decErr = decodeCompactOrigECH(code, oCfgID, oEnc, pt[pos:pos+oPayLen])
+			if decErr != nil {
+				return nil, SpliceTarget{}, 0, nil, decErr
+			}
+			pos += oPayLen
+		} else {
+			if pos+2 > len(pt) {
+				return nil, SpliceTarget{}, 0, nil, errors.New("truncated origECH length")
+			}
+			origECHLen := int(binary.BigEndian.Uint16(pt[pos : pos+2]))
+			pos += 2
+			if pos+origECHLen+1 > len(pt) {
+				return nil, SpliceTarget{}, 0, nil, errors.New("truncated origECH data")
+			}
+			origECH = pt[pos : pos+origECHLen]
+			pos += origECHLen
 		}
-		origECHLen := int(binary.BigEndian.Uint16(pt[pos : pos+2]))
-		pos += 2
-		if pos+origECHLen+1 > len(pt) {
-			return nil, SpliceTarget{}, [16]byte{}, nil, errors.New("truncated origECH data")
-		}
-		origECH = pt[pos : pos+origECHLen]
-		pos += origECHLen
 	}
 
 	if pos >= len(pt) {
-		return nil, SpliceTarget{}, [16]byte{}, nil, errors.New("missing trailing padding length")
+		return nil, SpliceTarget{}, 0, nil, errors.New("missing trailing padding length")
 	}
 	padLen := int(pt[len(pt)-1])
 	if len(pt)-1-pos != padLen {
-		return nil, SpliceTarget{}, [16]byte{}, nil, errors.New("trailing padding length mismatch")
+		return nil, SpliceTarget{}, 0, nil, errors.New("trailing padding length mismatch")
 	}
 	for _, b := range pt[pos : len(pt)-1] {
 		if b != 0 {
-			return nil, SpliceTarget{}, [16]byte{}, nil, errors.New("non-zero Wire v3 padding byte")
+			return nil, SpliceTarget{}, 0, nil, errors.New("non-zero Wire v4 padding byte")
 		}
 	}
 
@@ -1411,27 +1605,27 @@ func unmaskECHClientHelloWithContext(
 		}
 	}
 	if curSNIIdx < 0 {
-		return nil, SpliceTarget{}, [16]byte{}, nil, errors.New("SNI extension missing after ECH restore")
+		return nil, SpliceTarget{}, 0, nil, errors.New("SNI extension missing after ECH restore")
 	}
 	if origSNIIdx == -1 {
 		ch.extensions = append(ch.extensions[:curSNIIdx], ch.extensions[curSNIIdx+1:]...)
 	} else {
 		if curSNIIdx != origSNIIdx {
-			return nil, SpliceTarget{}, [16]byte{}, nil, errors.New("SNI extension index mismatch")
+			return nil, SpliceTarget{}, 0, nil, errors.New("SNI extension index mismatch")
 		}
 		ch.extensions[curSNIIdx].data = origSNI
 	}
 
 	restored, err := ch.serialize()
 	if err != nil {
-		return nil, SpliceTarget{}, [16]byte{}, nil, err
+		return nil, SpliceTarget{}, 0, nil, err
 	}
 	checkCH, err := parseClientHello(restored)
 	if err != nil || !checkCH.offersTLS13 {
-		return nil, SpliceTarget{}, [16]byte{}, nil, errors.New("restored ClientHello failed TLS 1.3 verification")
+		return nil, SpliceTarget{}, 0, nil, errors.New("restored ClientHello failed TLS 1.3 verification")
 	}
 
-	return restored, target, userUUID, echCtx, nil
+	return restored, target, userShortID, echCtx, nil
 }
 
 // ServerHelloKind classifies the server's initial TLS response during ECH-Splice probing.
@@ -1826,7 +2020,7 @@ func (h *SpliceHandler) HandleOrPassThrough(conn net.Conn) (net.Conn, bool, erro
 	}
 
 	now := time.Now()
-	origCH, target, userUUID, echCtx, unmaskErr := unmaskECHClientHelloWithContext(
+	origCH, target, userShortID, echCtx, unmaskErr := unmaskECHClientHelloWithContext(
 		raw,
 		h.serverPriv,
 		h.serverPub[:],
@@ -1852,21 +2046,21 @@ func (h *SpliceHandler) HandleOrPassThrough(conn net.Conn) (net.Conn, bool, erro
 		return passThrough()
 	}
 
-	h.serveSpliced(conn, origCH, dest, userUUID, echCtx)
+	h.serveSpliced(conn, origCH, dest, userShortID, echCtx)
 	return nil, true, nil
 }
 
-func (h *SpliceHandler) serveSpliced(clientConn net.Conn, origCH []byte, dest net.Destination, userUUID [16]byte, echCtx *unmaskedECHContext) {
+func (h *SpliceHandler) serveSpliced(clientConn net.Conn, origCH []byte, dest net.Destination, userShortID uint16, echCtx *unmaskedECHContext) {
 	if h.dispatchFn != nil {
-		h.serveSplicedViaDispatcher(clientConn, origCH, dest, userUUID, echCtx)
+		h.serveSplicedViaDispatcher(clientConn, origCH, dest, userShortID, echCtx)
 		return
 	}
 	h.serveSplicedDirect(clientConn, origCH, dest, echCtx)
 }
 
-func (h *SpliceHandler) serveSplicedViaDispatcher(clientConn net.Conn, origCH []byte, dest net.Destination, userUUID [16]byte, echCtx *unmaskedECHContext) {
+func (h *SpliceHandler) serveSplicedViaDispatcher(clientConn net.Conn, origCH []byte, dest net.Destination, userShortID uint16, echCtx *unmaskedECHContext) {
 	var madeLink atomic.Bool
-	dispatchErr := h.dispatchFn(dest, userUUID, clientConn, func(statConn net.Conn, cancel context.CancelFunc) (*session.Inbound, *transport.Link, func()) {
+	dispatchErr := h.dispatchFn(dest, userShortID, clientConn, func(statConn net.Conn, cancel context.CancelFunc) (*session.Inbound, *transport.Link, func()) {
 		madeLink.Store(true)
 		inbound := &session.Inbound{
 			Name:          "reality-ech-splice",

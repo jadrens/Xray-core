@@ -3,7 +3,6 @@ package outbound
 import (
 	"context"
 	"crypto/ecdh"
-	"crypto/sha256"
 	goerrors "errors"
 	"io"
 	stdnet "net"
@@ -446,7 +445,7 @@ func newECHSpliceClientState(streamSettings *internet.MemoryStreamConfig, hasEnc
 	}
 	st := &echSpliceClientState{
 		serverPub:  serverPub,
-		salt:       sha256.Sum256([]byte("xray-reality-ech-splice-v3:" + realityCfg.SpliceSecret)),
+		salt:       reality.DeriveECHSalt(realityCfg.SpliceSecret),
 		secret:     realityCfg.SpliceSecret,
 		coverSNI:   realityCfg.ServerName,
 		nonTLS13:   newClientNonTLS13Cache(clientNonTLS13TTL),

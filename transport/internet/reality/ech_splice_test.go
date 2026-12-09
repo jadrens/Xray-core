@@ -142,7 +142,7 @@ func TestMaskUnmaskECHRoundtrip(t *testing.T) {
 			seenCfgIDs[echData[5]] = true
 
 			var replayed bool
-			restored, gotTarget, gotUUID, err := UnmaskECHClientHello(masked, priv, secret, serverNames, now, 30*time.Second, func([32]byte) bool {
+			restored, gotTarget, gotShortID, err := UnmaskECHClientHello(masked, priv, secret, serverNames, now, 30*time.Second, func([32]byte) bool {
 				if replayed {
 					return true
 				}
@@ -158,8 +158,9 @@ func TestMaskUnmaskECHRoundtrip(t *testing.T) {
 			if gotTarget != tc.target {
 				t.Fatalf("target mismatch: got %+v want %+v", gotTarget, tc.target)
 			}
-			if gotUUID != testUUID {
-				t.Fatalf("uuid mismatch: got %x want %x", gotUUID, testUUID)
+			wantShortID := DeriveECHUserShortID(testUUID)
+			if gotShortID != wantShortID {
+				t.Fatalf("shortID mismatch: got 0x%04x want 0x%04x", gotShortID, wantShortID)
 			}
 
 			// Tampering outer ClientHello outside ECH extension must fail full-AAD check.
@@ -534,15 +535,16 @@ func TestSpliceHandlerPassThroughAndDowngrade(t *testing.T) {
 		t.Fatal("HRR target MUST NOT be marked as non-TLS1.3")
 	}
 
-	// 5. SpliceHandlerWithDispatcher verifies DispatchLink + userUUID propagation + CanSpliceCopy flip on ServerHello.
+	// 5. SpliceHandlerWithDispatcher verifies DispatchLink + userShortID propagation + CanSpliceCopy flip on ServerHello.
 	var canSpliceAtEnd int
-	var gotDispatchUUID [16]byte
+	var gotDispatchShortID uint16
 	wantDispatchUUID := [16]byte{0xde, 0xad, 0xbe, 0xef, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}
+	wantDispatchShortID := DeriveECHUserShortID(wantDispatchUUID)
 	dispHandler := NewSpliceHandlerWithDispatcher(
 		&Config{EnableEchSplice: true, SpliceSecret: secret, SpliceMaxTimeDiff: 30000},
 		&goreality.Config{PrivateKey: priv, ServerNames: map[string]bool{coverSNI: true}},
-		func(dest xraynet.Destination, userUUID [16]byte, rawConn xraynet.Conn, makeLink func(xraynet.Conn, context.CancelFunc) (*session.Inbound, *transport.Link, func())) error {
-			gotDispatchUUID = userUUID
+		func(dest xraynet.Destination, userShortID uint16, rawConn xraynet.Conn, makeLink func(xraynet.Conn, context.CancelFunc) (*session.Inbound, *transport.Link, func())) error {
+			gotDispatchShortID = userShortID
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			inbound, link, cleanup := makeLink(rawConn, cancel)
@@ -603,8 +605,8 @@ func TestSpliceHandlerPassThroughAndDowngrade(t *testing.T) {
 	if canSpliceAtEnd != 1 {
 		t.Fatalf("expected inbound.CanSpliceCopy == 1 after TLS 1.3 ServerHello, got %d", canSpliceAtEnd)
 	}
-	if gotDispatchUUID != wantDispatchUUID {
-		t.Fatalf("dispatcher received userUUID %x, want %x", gotDispatchUUID, wantDispatchUUID)
+	if gotDispatchShortID != wantDispatchShortID {
+		t.Fatalf("dispatcher received shortID=0x%04x want 0x%04x", gotDispatchShortID, wantDispatchShortID)
 	}
 }
 
@@ -1446,7 +1448,7 @@ func TestWireV3CompactFormatAndGuards(t *testing.T) {
 	now := time.Unix(1770000000, 0)
 	wantUUID := [16]byte{0xaa, 0xbb, 0xcc, 0xdd, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}
 
-	decryptRawPT := func(masked []byte) ([]byte, []byte, [12]byte) {
+	decryptRawPT := func(masked []byte) ([]byte, []byte) {
 		ch, pErr := parseClientHello(masked)
 		if pErr != nil {
 			t.Fatal(pErr)
@@ -1461,7 +1463,7 @@ func TestWireV3CompactFormatAndGuards(t *testing.T) {
 		if sErr != nil {
 			t.Fatal(sErr)
 		}
-		aead, nonce, aErr := deriveECHAEAD(shared, salt[:], echData[8:40], serverPubBytes, echData[5])
+		ctr, macKey, aErr := deriveECHEtM(shared, salt[:], echData[8:40], serverPubBytes, echData[5])
 		if aErr != nil {
 			t.Fatal(aErr)
 		}
@@ -1469,38 +1471,36 @@ func TestWireV3CompactFormatAndGuards(t *testing.T) {
 		if aadErr != nil {
 			t.Fatal(aadErr)
 		}
-		pt, oErr := aead.Open(nil, nonce, echData[echExtHeaderLen:echExtHeaderLen+pLen], aad)
+		pt, oErr := openECHPayloadEtM(ctr, macKey, aad, echData[echExtHeaderLen:echExtHeaderLen+pLen], nil)
 		if oErr != nil {
-			t.Fatalf("AEAD open failed: %v", oErr)
+			t.Fatalf("EtM open failed: %v", oErr)
 		}
-		var nonceArr [12]byte
-		copy(nonceArr[:], nonce)
-		return pt, aad, nonceArr
+		return pt, aad
 	}
 
-	// 1. Matching SNI + port 443 sets SNIMatchesTarget + DefaultPort443 and omits both origSNI and port.
+	// 1. Matching SNI + port 443 sets SNIMatchesTarget + DefaultPort443 + TokenizedDomain and omits both origSNI and port.
 	origMatch := buildTestClientHello("www.example.com", true)
 	maskedMatch, err := MaskECHClientHello(origMatch, serverPub, secret, coverSNI,
 		SpliceTarget{AddrType: echAtypDomain, Domain: "www.example.com", Port: 443}, wantUUID, now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ptMatch, _, _ := decryptRawPT(maskedMatch)
-	if ptMatch[0] != 3 {
-		t.Fatalf("version=%d want 3", ptMatch[0])
+	ptMatch, _ := decryptRawPT(maskedMatch)
+	if (ptMatch[0] & echVersionHeaderMask) != echWireV4Marker {
+		t.Fatalf("ver_flags=0x%02x want marker 0x40", ptMatch[0])
 	}
-	if (ptMatch[1] & (echFlagSNIMatchesTarget | echFlagDefaultPort443)) != (echFlagSNIMatchesTarget | echFlagDefaultPort443) {
-		t.Fatalf("expected SNIMatchesTarget|DefaultPort443 flags, got 0x%02x", ptMatch[1])
+	flagsMatch := ptMatch[0] & echFlagMask
+	if (flagsMatch & (echFlagSNIMatchesTarget | echFlagDefaultPort443 | echFlagTokenizedDomain)) != (echFlagSNIMatchesTarget | echFlagDefaultPort443 | echFlagTokenizedDomain) {
+		t.Fatalf("expected SNIMatchesTarget|DefaultPort443|TokenizedDomain flags, got 0x%02x", flagsMatch)
 	}
-	if binary.BigEndian.Uint32(ptMatch[2:6]) != uint32(now.Unix()) {
-		t.Fatalf("4B ts_sec mismatch: got %d want %d", binary.BigEndian.Uint32(ptMatch[2:6]), uint32(now.Unix()))
+	gotTS24 := uint32(ptMatch[1])<<16 | uint32(ptMatch[2])<<8 | uint32(ptMatch[3])
+	wantTS24 := uint32(now.Unix()) & 0x00ffffff
+	if gotTS24 != wantTS24 {
+		t.Fatalf("3B ts24 mismatch: got 0x%06x want 0x%06x", gotTS24, wantTS24)
 	}
-	if !bytes.Equal(ptMatch[6:22], wantUUID[:]) {
-		t.Fatalf("UUID mismatch in pt")
-	}
-	// Exact payload before padding: 1+1+4+16 + (1+1+15) + 1 = 40 bytes; padLen = 128 - 41 = 87.
-	if ptMatch[len(ptMatch)-1] != 87 {
-		t.Fatalf("expected compact SNI-dedup padLen=87, got %d", ptMatch[len(ptMatch)-1])
+	wantShort := DeriveECHUserShortID(wantUUID)
+	if gotShort := binary.BigEndian.Uint16(ptMatch[4:6]); gotShort != wantShort {
+		t.Fatalf("shortID mismatch: got 0x%04x want 0x%04x", gotShort, wantShort)
 	}
 
 	// 2. Mismatched SNI (case difference) clears SNIMatchesTarget and restores exact case.
@@ -1510,36 +1510,30 @@ func TestWireV3CompactFormatAndGuards(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ptMixed, _, _ := decryptRawPT(maskedMixed)
-	if (ptMixed[1] & (echFlagSNIMatchesTarget | echFlagDefaultPort443)) != 0 {
-		t.Fatalf("expected SNIMatchesTarget and DefaultPort443 cleared, got 0x%02x", ptMixed[1])
+	ptMixed, _ := decryptRawPT(maskedMixed)
+	if (ptMixed[0] & (echFlagSNIMatchesTarget | echFlagDefaultPort443)) != 0 {
+		t.Fatalf("expected SNIMatchesTarget and DefaultPort443 cleared, got 0x%02x", ptMixed[0])
 	}
-	restoredMixed, gotTargetMixed, gotUUIDMixed, err := UnmaskECHClientHello(
+	restoredMixed, gotTargetMixed, gotShortMixed, err := UnmaskECHClientHello(
 		maskedMixed, priv, secret, map[string]bool{coverSNI: true}, now, time.Minute, nil,
 	)
-	if err != nil || !bytes.Equal(restoredMixed, origMixed) || gotTargetMixed.Port != 8443 || gotUUIDMixed != wantUUID {
+	if err != nil || !bytes.Equal(restoredMixed, origMixed) || gotTargetMixed.Port != 8443 || gotShortMixed != wantShort {
 		t.Fatalf("mismatched SNI roundtrip failed: err=%v eq=%v target=%+v", err, bytes.Equal(restoredMixed, origMixed), gotTargetMixed)
 	}
 
-	// 3. Reject reserved flag bits and non-zero padding bytes when re-sealed with valid AEAD.
+	// 3. Reject wrong version marker and non-zero padding bytes when re-sealed with valid EtM.
 	reSeal := func(mutatedPT []byte, baseMasked []byte) []byte {
 		ch, _ := parseClientHello(baseMasked)
 		echData := ch.extensions[ch.echExtIdx].data
 		pLen := int(binary.BigEndian.Uint16(echData[40:42]))
 		ephPub, _ := ecdh.X25519().NewPublicKey(echData[8:40])
 		shared, _ := priv.ECDH(ephPub)
-		aead, nonce, _ := deriveECHAEAD(shared, salt[:], echData[8:40], serverPubBytes, echData[5])
+		ctr, macKey, _ := deriveECHEtM(shared, salt[:], echData[8:40], serverPubBytes, echData[5])
 		aad, _ := buildECHOuterAAD(baseMasked, ch.echExtDataOffset, pLen)
 		out := append([]byte(nil), baseMasked...)
 		ctStart := ch.echExtDataOffset + echExtHeaderLen
-		aead.Seal(out[ctStart:ctStart], nonce, mutatedPT, aad)
+		sealECHPayloadEtM(ctr, macKey, aad, mutatedPT, out[ctStart:ctStart])
 		return out
-	}
-
-	badFlagsPT := append([]byte(nil), ptMatch...)
-	badFlagsPT[1] |= 0x80
-	if _, _, _, err := UnmaskECHClientHello(reSeal(badFlagsPT, maskedMatch), priv, secret, map[string]bool{coverSNI: true}, now, time.Minute, nil); err == nil {
-		t.Fatal("expected reserved flag bit rejection")
 	}
 
 	badPadPT := append([]byte(nil), ptMatch...)
@@ -1548,9 +1542,195 @@ func TestWireV3CompactFormatAndGuards(t *testing.T) {
 		t.Fatal("expected non-zero padding byte rejection")
 	}
 
-	v2PT := append([]byte(nil), ptMatch...)
-	v2PT[0] = 2
-	if _, _, _, err := UnmaskECHClientHello(reSeal(v2PT, maskedMatch), priv, secret, map[string]bool{coverSNI: true}, now, time.Minute, nil); err == nil {
-		t.Fatal("expected v2 payload rejection")
+	v3PT := append([]byte(nil), ptMatch...)
+	v3PT[0] = (v3PT[0] & echFlagMask) | 0x80 // non-v4 version bits
+	if _, _, _, err := UnmaskECHClientHello(reSeal(v3PT, maskedMatch), priv, secret, map[string]bool{coverSNI: true}, now, time.Minute, nil); err == nil {
+		t.Fatal("expected invalid version bits rejection")
+	}
+}
+
+func makeFakeGREASEECHExtension(payloadLen int) tlsExtension {
+	data := make([]byte, echExtHeaderLen+payloadLen)
+	data[0] = echTypeOuter
+	binary.BigEndian.PutUint16(data[1:3], echKDFHKDFSHA256)
+	binary.BigEndian.PutUint16(data[3:5], echAEADAES128GCM)
+	data[5] = 0x42
+	binary.BigEndian.PutUint16(data[6:8], 32)
+	_, _ = rand.Read(data[8:40])
+	binary.BigEndian.PutUint16(data[40:42], uint16(payloadLen))
+	_, _ = rand.Read(data[echExtHeaderLen:])
+	return tlsExtension{typ: extECH, data: data}
+}
+
+func TestWireV4DomainTokenizerAndSizeMatrix(t *testing.T) {
+	priv, _ := ecdh.X25519().GenerateKey(rand.Reader)
+	serverPub := priv.PublicKey()
+	secret := "wire-v4-matrix-secret"
+	coverSNI := "www.apple.com"
+	wantUUID := [16]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	now := time.Now().Truncate(time.Second)
+
+	domains := []string{
+		"example.com",
+		"httpbin.org",
+		"www.cloudflare.com",
+		"cloudflare-ech.com",
+		"www.google.com",
+		"api.github.com",
+		"raw.githubusercontent.com",
+		"d3c33hcgiwev3.cloudfront.net",
+		"fonts.googleapis.com",
+		"lh3.googleusercontent.com",
+		"r2---sn-nx5e6n7s.googlevideo.com",
+		"cdn.discordapp.com",
+		"api.openai.com",
+		"api.anthropic.com",
+		"www.apple.com",
+		"dtwmv1.koi.ci",
+		"www.wikipedia.org",
+		"www.reddit.com",
+		"video.twimg.com",
+		"store.steampowered.com",
+	}
+
+	boundaryNow := time.Unix((1<<24)+2, 0)
+	tsBeforeWrap := reconstructTimestamp24(boundaryNow, uint32((1<<24)-5))
+	if delta := boundaryNow.Sub(tsBeforeWrap); delta != 7*time.Second {
+		t.Fatalf("ts24 wraparound delta = %v, want 7s", delta)
+	}
+
+	greaseHits := 0
+	totalChrome := 0
+	for _, dom := range domains {
+		if enc, ok := encodeDomainTokenized(dom); ok {
+			dec, err := decodeDomainTokenized(enc)
+			if err != nil || dec != dom {
+				t.Fatalf("tokenizer roundtrip failed for %q: dec=%q err=%v", dom, dec, err)
+			}
+		}
+
+		origNoECH := buildTestClientHello(dom, true)
+		maskedNoECH, err := MaskECHClientHello(origNoECH, serverPub, secret, coverSNI,
+			SpliceTarget{AddrType: echAtypDomain, Domain: dom, Port: 443}, wantUUID, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		restored, gotT, _, err := UnmaskECHClientHello(maskedNoECH, priv, secret, map[string]bool{coverSNI: true}, now, time.Minute, nil)
+		if err != nil || !bytes.Equal(restored, origNoECH) || gotT.Domain != dom {
+			t.Fatalf("no-origECH roundtrip failed for %q: %v", dom, err)
+		}
+		chNo, _ := parseClientHello(maskedNoECH)
+		pLenNo := int(binary.BigEndian.Uint16(chNo.extensions[chNo.echExtIdx].data[40:42]))
+		if pLenNo != 144 && pLenNo != 176 && pLenNo != 208 && pLenNo != 240 {
+			t.Fatalf("expected no-origECH payload in Chrome GREASE bucket, got %d", pLenNo)
+		}
+
+		for _, gLen := range chromeGREASEPayloadLens {
+			orig := buildTestClientHello(dom, true, makeFakeGREASEECHExtension(gLen))
+			masked, err := MaskECHClientHello(orig, serverPub, secret, coverSNI,
+				SpliceTarget{AddrType: echAtypDomain, Domain: dom, Port: 443}, wantUUID, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			restored, gotT, _, err := UnmaskECHClientHello(masked, priv, secret, map[string]bool{coverSNI: true}, now, time.Minute, nil)
+			if err != nil || !bytes.Equal(restored, orig) || gotT.Domain != dom {
+				t.Fatalf("GREASE %d roundtrip failed for %q: %v", gLen, dom, err)
+			}
+			ch, _ := parseClientHello(masked)
+			pLen := int(binary.BigEndian.Uint16(ch.extensions[ch.echExtIdx].data[40:42]))
+			if pLen < 144 || (pLen-16)%32 != 0 {
+				t.Fatalf("RFC 9849 alignment violation: %d", pLen)
+			}
+			totalChrome++
+			if pLen <= 240 {
+				greaseHits++
+			}
+		}
+	}
+	if greaseHits == 0 || totalChrome == 0 {
+		t.Fatalf("unexpected matrix stats: %d/%d", greaseHits, totalChrome)
+	}
+}
+
+func TestWireV4RejectsInvalidFlagCombinations(t *testing.T) {
+	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ephPriv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret := "flag-validation-secret"
+	salt := deriveECHSalt(secret)
+	coverSNI := "www.apple.com"
+	now := time.Now().Truncate(time.Second)
+
+	sealCustomPT := func(pt []byte) []byte {
+		baseCH := buildTestClientHello(coverSNI, true)
+		ch, err := parseClientHello(baseCH)
+		if err != nil {
+			t.Fatal(err)
+		}
+		targetCTLen := 144
+		echData := make([]byte, echExtHeaderLen+targetCTLen)
+		echData[0] = echTypeOuter
+		binary.BigEndian.PutUint16(echData[1:3], echKDFHKDFSHA256)
+		binary.BigEndian.PutUint16(echData[3:5], echAEADAES128GCM)
+		echData[5] = 0x11
+		binary.BigEndian.PutUint16(echData[6:8], 32)
+		copy(echData[8:40], ephPriv.PublicKey().Bytes())
+		binary.BigEndian.PutUint16(echData[40:42], uint16(targetCTLen))
+		insertAt := findECHInsertIdx(ch.extensions, ch.sniExtIdx)
+		ch.extensions = insertTLSExtension(ch.extensions, insertAt, tlsExtension{typ: extECH, data: echData})
+
+		outer, echDataOff, err := ch.serializeWithECHOffset()
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctStart := echDataOff + echExtHeaderLen
+		var aadStack [2048]byte
+		aad, err := buildECHOuterAADInto(aadStack[:], outer, echDataOff, targetCTLen)
+		if err != nil {
+			t.Fatal(err)
+		}
+		shared, err := ephPriv.ECDH(priv.PublicKey())
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctr, macKey, err := deriveECHEtM(shared, salt[:], ephPriv.PublicKey().Bytes(), priv.PublicKey().Bytes(), 0x11)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ct := sealECHPayloadEtM(ctr, macKey, aad, pt, outer[ctStart:ctStart])
+		if len(ct) != targetCTLen {
+			t.Fatalf("unexpected ct len %d", len(ct))
+		}
+		return outer
+	}
+
+	// 1. CompactOrigECH (0x20) without HasOrigECH (0x04) must fail.
+	ts24 := uint32(now.Unix()) & 0x00ffffff
+	ptBadCompact := make([]byte, 144-echAuthTagLen)
+	ptBadCompact[0] = echWireV4Marker | echFlagCompactOrigECH | echFlagDefaultPort443
+	ptBadCompact[1], ptBadCompact[2], ptBadCompact[3] = byte(ts24>>16), byte(ts24>>8), byte(ts24)
+	ptBadCompact[6] = echAtypIPv4
+	copy(ptBadCompact[7:11], []byte{1, 1, 1, 1})
+	ptBadCompact[11] = echNoSNIIdx
+	ptBadCompact[len(ptBadCompact)-1] = byte(len(ptBadCompact) - 13)
+	if _, _, _, err := UnmaskECHClientHello(sealCustomPT(ptBadCompact), priv, secret, map[string]bool{coverSNI: true}, now, time.Minute, nil); err == nil {
+		t.Fatal("expected UnmaskECHClientHello to reject echFlagCompactOrigECH without echFlagHasOrigECH")
+	}
+
+	// 2. TokenizedDomain (0x10) with IPv4 target must fail.
+	ptBadTokIP := make([]byte, 144-echAuthTagLen)
+	ptBadTokIP[0] = echWireV4Marker | echFlagTokenizedDomain | echFlagDefaultPort443
+	ptBadTokIP[1], ptBadTokIP[2], ptBadTokIP[3] = byte(ts24>>16), byte(ts24>>8), byte(ts24)
+	ptBadTokIP[6] = echAtypIPv4
+	copy(ptBadTokIP[7:11], []byte{1, 1, 1, 1})
+	ptBadTokIP[11] = echNoSNIIdx
+	ptBadTokIP[len(ptBadTokIP)-1] = byte(len(ptBadTokIP) - 13)
+	if _, _, _, err := UnmaskECHClientHello(sealCustomPT(ptBadTokIP), priv, secret, map[string]bool{coverSNI: true}, now, time.Minute, nil); err == nil {
+		t.Fatal("expected UnmaskECHClientHello to reject echFlagTokenizedDomain with IPv4 target")
 	}
 }

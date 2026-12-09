@@ -39,6 +39,7 @@ import (
 	"github.com/xtls/xray-core/proxy/vless/encoding"
 	"github.com/xtls/xray-core/proxy/vless/encryption"
 	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/reality"
 	"github.com/xtls/xray-core/transport/internet/stat"
 	"github.com/xtls/xray-core/transport/internet/tls"
@@ -67,6 +68,14 @@ func init() {
 			}
 		}
 
+		if mss, ok := session.StreamSettingsFromContext(ctx).(*internet.MemoryStreamConfig); ok {
+			if realityCfg := reality.ConfigFromStreamSettings(mss); realityCfg != nil && realityCfg.EnableEchSplice {
+				if err := validator.EnableStrictShortIDs(); err != nil {
+					return nil, err
+				}
+			}
+		}
+
 		return New(ctx, c, dc, validator)
 	}))
 }
@@ -92,6 +101,32 @@ func (h *Handler) LookupUser(id [16]byte) *protocol.MemoryUser {
 		return nil
 	}
 	return h.validator.Get(uuid.UUID(id))
+}
+
+// LookupUserByShortID returns the configured VLESS user matching shortID in O(1), or nil.
+func (h *Handler) LookupUserByShortID(shortID uint16) *protocol.MemoryUser {
+	if h == nil || h.validator == nil {
+		return nil
+	}
+	if sl, ok := h.validator.(interface {
+		GetByShortID(uint16) *protocol.MemoryUser
+	}); ok {
+		return sl.GetByShortID(shortID)
+	}
+	return nil
+}
+
+// EnableStrictShortIDs enforces 16-bit ECH-Splice short ID uniqueness for this inbound's users.
+func (h *Handler) EnableStrictShortIDs() error {
+	if h == nil || h.validator == nil {
+		return nil
+	}
+	if enforcer, ok := h.validator.(interface {
+		EnableStrictShortIDs() error
+	}); ok {
+		return enforcer.EnableStrictShortIDs()
+	}
+	return nil
 }
 
 // New creates a new VLess inbound handler.
